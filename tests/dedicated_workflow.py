@@ -5,9 +5,12 @@ from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import mock
 
@@ -33,6 +36,7 @@ class FileDrive:
         self.device = "disk4"
         self.ejected = False
         self.fail_write = False
+        self.exit_code = 0
         self.corrupt = False
         self.corrupt_original = False
         self.writes = 0
@@ -48,7 +52,7 @@ class FileDrive:
         tracks.append(Track(len(tracks) + 1, len(tracks) + 1, nwa, free, 15, True, False, nwa))
         return {"medium": "CD-R", "whole_disk": self.device, "reported_block_bytes": 2352,
                 "drive": {"model": "Test Optical Drive", "bus": "USB"}, "appendable": True,
-                "free_blocks": free, "nwa": [nwa]}, tracks, self.identity
+                "free_blocks": free, "nwa": [nwa], "recorded_sessions": len(tracks) - 1}, tracks, self.identity
 
     @contextmanager
     def read_track(self, snapshot, track, blocks):
@@ -68,10 +72,12 @@ class FileDrive:
 
         yield sector
 
-    def write(self, image):
+    def write(self, image, _lock_fd):
         self.writes += 1
         if self.fail_write:
             raise subprocess.TimeoutExpired("mock write", 1)
+        if self.exit_code:
+            return subprocess.CompletedProcess("mock write", self.exit_code, stderr=b"raw tool output")
         self.appended = image.read_bytes()
         self.ejected = True
         return subprocess.CompletedProcess("mock write", 0)
@@ -86,7 +92,7 @@ def expect_reason(reason, action):
         raise AssertionError(f"expected {reason}")
 
 
-def workflow(work, fixture, *, uncertain=False):
+def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native_exit=0):
     drive = FileDrive(work, fixture)
     real_run = subprocess.run
 
@@ -134,8 +140,31 @@ def workflow(work, fixture, *, uncertain=False):
         expect_reason("DISC_CHANGED", lambda: physical.append_once(path, swap))
         drive.identity = original_identity
         assert drive.writes == 0
+        if abort_before_write:
+            require_same_disc = physical._require_same_disc
+
+            def fail_after_claim(expected):
+                if physical._attempt_path(plan).exists():
+                    raise CliError("DISC_CHANGED", "Test disc removed after claim.")
+                return require_same_disc(expected)
+
+            with mock.patch("physical._require_same_disc", side_effect=fail_after_claim):
+                report = physical.append_once(path, lambda _: True)
+            assert report["status"] == "not_written" and report["reason"] == "DISC_CHANGED"
+            with mock.patch("physical.current_cd", side_effect=AssertionError("no device read expected")):
+                assert physical.verify_plan(path)["status"] == "not_written"
+            assert drive.writes == 0
+            return
         drive.fail_write = uncertain
-        report = physical.append_once(path, lambda ready: ready["image_sha256"] == plan["image_sha256"])
+        drive.exit_code = native_exit
+
+        def try_verify_during_write(image, lock_fd):
+            with mock.patch("physical.current_cd", side_effect=AssertionError("device is writing")):
+                assert physical.verify_plan(path)["status"] == "write_in_progress"
+            return drive.write(image, lock_fd)
+
+        with mock.patch("physical._burn_image", side_effect=try_verify_during_write):
+            report = physical.append_once(path, lambda ready: ready["image_sha256"] == plan["image_sha256"])
         assert drive.writes == 1
         expect_reason("ATTEMPT_EXISTS", lambda: physical.append_once(path, lambda _: True))
         copied = work / "copied" / path.parent.name
@@ -143,7 +172,14 @@ def workflow(work, fixture, *, uncertain=False):
         expect_reason("ATTEMPT_EXISTS", lambda: physical.append_once(copied / path.name, lambda _: True))
         if uncertain:
             assert report["status"] == "write_unknown"
+            assert report["write_reason"] == "WRITE_RESULT_UNAVAILABLE"
             assert physical.verify_plan(path)["status"] == "write_unknown"
+            assert (path.parent / physical.IMAGE_NAME).exists()
+            return
+        if native_exit:
+            assert report["status"] == "write_unknown" and report["native_exit"] == native_exit
+            assert report["write_reason"] == "NATIVE_WRITE_FAILED" and "raw tool output" not in json.dumps(report)
+            assert physical.verify_plan(path)["native_exit"] == native_exit
             return
         assert report["status"] == "awaiting_readback"
         drive.ejected = False
@@ -151,12 +187,39 @@ def workflow(work, fixture, *, uncertain=False):
         report = physical.verify_plan(path)
         assert report["status"] == "verified" and report["image_sha256"] == plan["image_sha256"], report
         assert report["files"] == 5 and report["next_lba"] > NEXT_LBA
+        assert not (path.parent / physical.IMAGE_NAME).exists()
+        drive.identity = "different disc during readback"
+        assert physical.verify_plan(path)["reason"] == "DISC_CHANGED"
+        drive.identity = original_identity
+        assert physical.verify_plan(path)["status"] == "verified"
         drive.corrupt = True
         assert physical.verify_plan(path)["status"] == "verify_failed"
         drive.corrupt = False
         drive.corrupt_original = True
         assert physical.verify_plan(path)["status"] == "verify_failed"
     print(f"PASS {fixture}: only one confirmed write, ejection and reinsertion, exact SHA-256 and corrupt readback")
+
+
+def test_interrupt(work):
+    real_run = subprocess.run
+    original_handler = signal.getsignal(signal.SIGINT)
+
+    def command(args, **kwargs):
+        assert args[0] == "/usr/bin/drutil" and kwargs["start_new_session"] is True
+        assert kwargs["stdin"] == subprocess.DEVNULL and "timeout" not in kwargs
+        script = "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); print('done')"
+        fd, = kwargs["pass_fds"]
+        return real_run([sys.executable, "-c", script, str(fd)], **kwargs)
+
+    fd = os.open(work / "fake.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with mock.patch("physical.subprocess.run", side_effect=command):
+            result = physical._burn_image(work / "fake.iso", fd)
+    finally:
+        os.close(fd)
+    assert result.returncode == 0 and result.stdout.strip() == b"done"
+    assert signal.getsignal(signal.SIGINT) == original_handler
+    print("PASS simulated writer survives terminal Ctrl-C; CLI restores its signal handler")
 
 
 if __name__ == "__main__":
@@ -166,3 +229,11 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
         workflow(Path(folder), "nero", uncertain=True)
         print("PASS indeterminate native write consumes the plan and cannot be retried")
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        workflow(Path(folder), "nero", abort_before_write=True)
+        print("PASS post-claim rejection never starts the writer and verify never opens the drive")
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        workflow(Path(folder), "nero", native_exit=1)
+        print("PASS native failure exit code survives readback without raw diagnostics")
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        test_interrupt(Path(folder))

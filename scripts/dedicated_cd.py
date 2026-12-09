@@ -14,6 +14,12 @@ from iso9660 import CD_DATA_PAYLOAD, RAW_BLOCK, InvalidImage, hash_entry
 from session_image import capture_session_metadata, validate_range
 
 
+class ReadbackError(InvalidImage):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def binding(snapshot):
     """Describe the selected appendable CD-R without exposing its raw identity."""
     status, tracks, identity = snapshot
@@ -66,7 +72,7 @@ def _read_track(snapshot, track, blocks):
 
             yield read_raw
     except OSError:
-        raise InvalidImage("could not read the raw CD-R track") from None
+        raise ReadbackError("READBACK_FAILED", "Could not read the approved CD-R track.") from None
     _require_same_snapshot(snapshot)
 
 
@@ -117,19 +123,20 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
             or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)):
         raise InvalidImage("invalid verified image length or SHA-256")
 
+    status, tracks, identity = snapshot
+    if (not isinstance(expected_binding, dict) or not isinstance(identity, str)
+            or sha256(identity.encode("utf-8")).hexdigest() != expected_binding.get("identity_sha256")
+            or status.get("drive") != expected_binding.get("drive") or status.get("medium") != expected_binding.get("medium")):
+        raise ReadbackError("DISC_CHANGED", "The drive or disc does not match the CD-01 plan.")
+    if status.get("appendable") is False:
+        raise ReadbackError("DISC_CLOSED", "The inserted disc is no longer open for append.")
     current = binding(snapshot)
-    if not isinstance(expected_binding, dict) or any(
-        current[key] != expected_binding.get(key) for key in ("identity_sha256", "drive", "medium")
-    ):
-        raise InvalidImage("the drive or disc does not match the CD-01 plan")
-
-    _, tracks, _ = snapshot
     recorded = [track for track in tracks if not track.blank]
     prior_layout = expected_binding.get("tracks")
     if (len(recorded) != 2 or not isinstance(prior_layout, list) or len(prior_layout) != 2
             or any(not isinstance(track, dict) for track in prior_layout)
             or [asdict(recorded[0])] != [track for track in prior_layout if track.get("blank") is False]):
-        raise InvalidImage("expected one new CD-01 track with the original track unchanged")
+        raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "Expected one new track with the original track unchanged.")
 
     previous, latest = recorded
     target = expected_binding.get("next_lba")
@@ -140,7 +147,7 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
             or latest.session != previous.session + 1 or latest.number != previous.number + 1
             or latest.start != target or latest.start < previous.start + previous.blocks
             or latest.mode not in CD_DATA_PAYLOAD or latest.damaged or latest.blocks < image_blocks):
-        raise InvalidImage("the new CD-01 session does not match the planned track geometry")
+        raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "The new session does not match the planned track geometry.")
 
     digest = sha256()
     with _read_track(snapshot, latest, image_blocks) as read_raw:

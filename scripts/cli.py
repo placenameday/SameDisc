@@ -122,7 +122,11 @@ def emit(result, json_output):
     elif result["status"] == "ready":
         emit_dedicated_summary(result, sys.stdout)
     elif result["status"] == "cancelled":
-        print("Append cancelled before writing.")
+        print("Operation cancelled.")
+    elif result["status"] == "not_written":
+        print(f"Writing did not start · {result['reason']}")
+    elif result["status"] == "write_in_progress":
+        print("The drive is in use by a SameDisc write. Wait before reading back or ejecting the disc.")
     elif result["status"] == "verified" and "image_path" not in result:
         print(f"Readback verified · session {result['session']} · {result['files']} files")
         print(f"Disc remains open · next writable LBA {result['next_lba']} · {result['free_blocks']} blocks free")
@@ -131,6 +135,8 @@ def emit(result, json_output):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
                     "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}
         print(result.get("message") or messages[result["status"]])
+        if result.get("reason"):
+            print(f"Reason {result['reason']}")
         print(f"Read back with samedisc verify --plan {str(result['plan_path'])!r}")
     else:
         print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
@@ -178,6 +184,9 @@ def main(argv=None):
         else:
             from physical import verify_plan
             result = verify_plan(args.plan.absolute())
+    except KeyboardInterrupt:
+        emit({"status": "cancelled", "reason": "CANCELLED"}, json_output)
+        return 130
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
         if isinstance(error, (CliError, DiscStatusError, JolietNameError)):
@@ -194,4 +203,4 @@ def main(argv=None):
             print(f"samedisc: {message}", file=sys.stderr)
         return 2 if reason == "USAGE" else 1
     emit(result, args.json)
-    return 1 if result["status"] in ("verify_failed", "write_unknown") else 0
+    return 1 if result["status"] in ("verify_failed", "write_unknown", "not_written", "write_in_progress") else 0

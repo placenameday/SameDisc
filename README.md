@@ -31,6 +31,8 @@ plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/n
 
 计划会核对 A 的路径和内容，再显示光驱、目标区段、容量和镜像 SHA-256。确认这个计划可以实写后，在终端运行 `./samedisc append --plan PLAN_PATH`，按提示输入本次确认短语。一次写入尝试只认一个计划，工具不会自动重试。光驱弹出或结果不明时，装回同一张盘并运行 `./samedisc verify --plan PLAN_PATH`。用计划命令显示的路径替换 `PLAN_PATH`。
 
+写入期间请等工具返回再弹出光盘。SameDisc 会保护已开始的写入免受终端 Ctrl-C 中断。若另一终端正在写盘，`verify` 会先报告写入进行中。已验证读回后会清理临时镜像，保留私有计划供再次核对。结果仍不确定时保留镜像。
+
 专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。当前物理入口只接受符合项目已知夹具的开放 CD-R，需要一台 USB 光驱。DVD-R 另行验收。
 
 ## 开发与测试
