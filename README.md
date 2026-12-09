@@ -4,26 +4,41 @@
 
 `v0.1.0-alpha.1` 是专用 CD-R 测试版。`./samedisc` 可以只读检查光盘、生成镜像、确认并写入一次、回验已刻文件。一张专用 CD-R 已通过 SameDisc 首刻、SameDisc 追加、Nero 再追加和 Mac 读回。普通文件盘的连续续刻及 DVD-R 仍待验收。 [CLI v0.1 设计](docs/tool-design.md)
 
-## 试用命令行
+## 使用命令行
 
-在项目目录用 Python 3.11 或更新版本运行。
+需要 macOS、PATH 中的 Python 3.11 或更新版本，以及 `xorriso`。使用 Homebrew 时可以运行 `brew install xorriso`。 [Homebrew xorriso](https://formulae.brew.sh/formula/xorriso)
 
-```sh
-./samedisc ./资料.pdf
-```
-
-当前开发版本把文件路径作为默认刻录入口。SameDisc 自动识别 CD-R 和单层 DVD-R，根据盘面准备首刻或续刻，校验写入数据并显示摘要供你确认。默认保持盘可追加，写完自动尝试读回。这个入口已用模拟光驱验证，实体写入验收沿用专用测试盘规则。
+在项目目录可先运行 `./samedisc` 查看帮助。要在任意目录使用，构建单文件命令并放进自己的命令目录。
 
 ```sh
-./samedisc inspect
-./samedisc inspect --history
+python3 scripts/bundle.py
+mkdir -p "$HOME/.local/bin"
+install -m 755 work/dist/samedisc "$HOME/.local/bin/samedisc"
+export PATH="$HOME/.local/bin:$PATH"
+samedisc --version
 ```
 
-`inspect` 只读检查当前光盘。`--history` 会逐段核对已录目录。需要供脚本读取时，可用 `--json` 获取版本号、操作状态及原因码。
+如果 `~/.local/bin` 已在 PATH 里，可以跳过 `export`。需要新开的终端也能找到命令时，把这条 `export` 写入你的 shell 配置。
+
+在终端输入 `samedisc` 加一个空格，把文件或文件夹拖进去，再按回车。
+
+```sh
+samedisc '/路径/会议 资料.pdf'
+```
+
+SameDisc 自动识别 CD-R 和单层 DVD-R，根据盘面准备首刻或续刻。确认时能看到所选文件、保留与新增的文件数、容量和镜像校验结果。输入屏幕上的确认短语才开始写入，直接回车取消。默认保持盘可追加，写完请求挂载并自动读回。这个入口已用模拟光驱验证，实体写入验收沿用专用测试盘规则。
+
+```sh
+samedisc inspect
+samedisc inspect --history
+samedisc plan '/路径/会议 资料.pdf'
+```
+
+`inspect` 只读检查盘面，`--history` 会逐段核对已录目录。`plan` 只准备镜像和计划，之后可从同一计划确认写入。需要供脚本读取时，可用 `--json` 获取版本号、操作状态及原因码。
 
 ## 单层 DVD-R 实验支持
 
-插入单层 DVD-R 后，直接输入 `./samedisc` 加一个空格，再把文件拖进终端。确认摘要会标明 DVD-R 刻录仍处于实验阶段。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
+单层 DVD-R 走相同入口。确认摘要会标明 DVD-R 刻录仍处于实验阶段。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
 
 分步测试时，可以先只准备第 1 段计划。
 
@@ -43,7 +58,7 @@
 
 计划会核对 A 的路径和内容，再显示光驱、目标区段、容量和镜像 SHA-256。确认这个计划可以实写后，在终端运行 `./samedisc append --plan PLAN_PATH`，按提示输入本次确认短语。一次写入尝试只认一个计划，工具不会自动重试。光驱弹出或结果不明时，装回同一张盘并运行 `./samedisc verify --plan PLAN_PATH`。用计划命令显示的路径替换 `PLAN_PATH`。
 
-写入期间请等工具返回再弹出光盘。SameDisc 会保护已开始的写入免受终端 Ctrl-C 中断。若另一终端正在写盘，`verify` 会先报告写入进行中。已验证读回后会清理临时镜像，保留私有计划供再次核对。结果仍不确定时保留镜像。
+写入期间请等工具返回再弹出光盘。SameDisc 会保护已开始的写入免受终端 Ctrl-C 中断。若另一终端正在写盘，`verify` 会先报告写入进行中。默认刻录入口在写前取消会清理临时任务，单独运行 `plan` 保存的计划可稍后继续。读回校验通过后会清理临时镜像，保留私有计划供再次核对。结果仍不确定时保留镜像。
 
 专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。通常用空白专用 CD-R 的 A 首刻计划或符合项目夹具的开放 CD-R 续刻计划。两种计划均需要一台 USB 光驱。
 
@@ -56,7 +71,7 @@
 | 光驱报告坏轨、目录无法验证或扇区读出失败 | 停止写入，可以检查各已写会话的目录 | 运行 `./samedisc inspect --history`，找出仍能读出目录的旧会话 |
 | 光驱忙碌、等待读回或写入结果不明 | 保留写入记录和已验证镜像，通过原计划读回复查 | 等光驱空闲后运行 `./samedisc verify --plan PLAN_PATH` |
 
-`inspect --history` 只报告区段、目录验证状态和文件数量。目录读得出时，文件内容仍应单独核对。`--json` 在可处理的异常中提供 `reason` 和 `hint`，空间不足时还提供 `required_blocks` 和 `free_blocks`。脚本可根据 `status` 区分 `verified` 和 `awaiting_readback`。
+`inspect --history` 只报告区段、目录验证状态和文件数量。目录读得出时，文件内容仍应单独核对。`--json` 在可处理的异常中提供 `reason` 和 `hint`，空间不足时还提供 `required_blocks` 和 `free_blocks`。脚本可根据 `status` 区分 `verified` 和 `awaiting_readback`，后者退出状态为 1，并附上只读复查命令。
 
 ## 开发与测试
 

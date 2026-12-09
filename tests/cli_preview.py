@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
@@ -74,7 +75,8 @@ def check_rejections(work):
     link = work / "link.txt"
     link.symlink_to(note)
     cli(work, "plan", "--fixture", "nero", str(link), reason="INVALID_INPUT")
-    cli(work, "plan", str(note), reason="USAGE")
+    cli(work, "plan", reason="USAGE")
+    cli(work, "plan", "--fixture", "nero", str(work / "missing.txt"), reason="INPUT_UNAVAILABLE")
     cli(work, "plan", "--initial-image", str(note), reason="USAGE")
     cli(work, "append", str(note), reason="USAGE")
 
@@ -101,9 +103,41 @@ def check_rejections(work):
     print("PASS collisions, unsupported paths, physical commands unavailable, changed inputs/source, malformed plans")
 
 
+def check_bundle(work):
+    from zipfile import ZipFile
+
+    bin_dir = work / "local bin"
+    executable = bin_dir / "samedisc"
+    subprocess.run([sys.executable, ROOT / "scripts" / "bundle.py", executable],
+                   cwd=work, capture_output=True, check=True)
+    with ZipFile(executable) as archive:
+        assert set(archive.namelist()) == {
+            "__main__.py", "LICENSE", "append_image.py", "cd_device.py", "check_cd01.py",
+            "cli.py", "cli_plan.py", "dedicated_cd.py", "disc_diagnostics.py", "iso9660.py",
+            "joliet_names.py", "physical.py", "session_image.py", "fixture_disc.py", "sessions.py",
+        }
+    env = {**os.environ, "TMPDIR": str(work), "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}
+    env.pop("PYTHONPATH", None)
+
+    def command(*args):
+        return subprocess.run(["samedisc", *args], cwd=work, env=env, text=True,
+                              capture_output=True, check=True, timeout=75).stdout
+
+    assert "drag files or folders" in command()
+    assert command("--version").startswith("SameDisc ")
+    selected = work / "拖入 文件.txt"
+    selected.write_bytes(b"standalone command\n")
+    plan = json.loads(command("plan", "--fixture", "nero", selected.name, "--json"))
+    result = json.loads(command("build", "--plan", plan["plan_path"], "--json"))
+    assert result["status"] == "verified" and Path(result["image_path"]).is_file()
+    print("PASS standalone samedisc on PATH, outside the checkout, with Chinese and spaces in a selected path")
+
+
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
             check_build(Path(folder), fixture_name, mode)
     with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
         check_rejections(Path(folder))
+    with TemporaryDirectory(prefix="samedisc-bundle-test-") as folder:
+        check_bundle(Path(folder))

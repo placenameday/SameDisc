@@ -111,7 +111,7 @@ def write_initial_iso(output, directory, volume_id):
     command = ["xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
                "-as", "mkisofs", "-J", "--norock", "-V", volume_id,
                "-o", str(output), str(directory)]
-    result = subprocess.run(command, capture_output=True, timeout=60)
+    result = subprocess.run(command, capture_output=True)
     if result.returncode:
         raise InvalidImage(f"xorriso could not build the first-session image (exit {result.returncode})")
     output.chmod(0o600)
@@ -125,7 +125,7 @@ def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volu
         "-outdev", f"stdio:{output}", "-rockridge", "off", "-joliet", "on",
         "-volid", volume_id, "-map", str(mapped), destination, "-commit", "-end",
     ]
-    result = subprocess.run(command, capture_output=True, timeout=60)
+    result = subprocess.run(command, capture_output=True)
     if b"el-torito" in result.stderr.lower():
         raise InvalidImage("xorriso reported boot metadata outside supported append formats")
     if result.returncode:

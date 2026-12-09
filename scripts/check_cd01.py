@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 from cd_device import current_cd
 from iso9660 import CD_DATA_PAYLOAD, RAW_BLOCK, InvalidImage, descriptors, hash_entry, tree, verify_path_tables
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 from sessions import SESSIONS
 
 

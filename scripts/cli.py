@@ -19,7 +19,7 @@ from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 
 
-VERSION = "0.1.0-alpha.1"
+VERSION = "0.1.0-alpha.2.dev0"
 COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify"}
 
 HINTS = {
@@ -28,7 +28,7 @@ HINTS = {
     "DEVICE_BUSY": "Wait for the drive to become idle before checking the disc again.",
     "DEVICE_UNAVAILABLE": "Check the optical drive's USB connection and run inspect again.",
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
-    "BLANK_DISC": "Use plan --blank-test-disc to prepare the built-in first session on a dedicated blank disc.",
+    "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
     "INSUFFICIENT_SPACE": "Select fewer new files and create a new plan, or use a fresh disc.",
     "FILE_TOO_LARGE": "Select a smaller file or split it into parts under 4 GiB before adding it to a disc.",
@@ -46,6 +46,9 @@ HINTS = {
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
     "UNVERIFIED_TEST_DISC": "Use the dedicated test disc containing the built-in session A files.",
     "UNVERIFIED_DATA_DISC": "Use inspect --history to check the disc before creating another write plan.",
+    "MISSING_XORRISO": "Install xorriso and make it available on your PATH. With Homebrew, run brew install xorriso.",
+    "INPUT_UNAVAILABLE": "Check the selected path and its permissions. For cloud files, download them first.",
+    "UNMOUNT_FAILED": "Close apps using the disc and prepare a new plan.",
 }
 
 
@@ -56,7 +59,7 @@ class Parser(argparse.ArgumentParser):
 
 def arguments():
     parser = Parser(prog="samedisc", usage="%(prog)s PATH ... | %(prog)s COMMAND ...",
-                    description="Write files after confirmation and keep the disc open for another session.")
+                    description="Type samedisc, add a space, then drag files or folders into Terminal and press Return.")
     parser.add_argument("--version", action="version", version=f"SameDisc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     burn = subparsers.add_parser("burn", help="Write the selected files (the default when given paths)")
@@ -65,17 +68,17 @@ def arguments():
     inspect_modes = inspect.add_mutually_exclusive_group()
     inspect_modes.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
     inspect_modes.add_argument("--history", action="store_true", help="Check directories in earlier recorded sessions")
-    plan = subparsers.add_parser("plan", help="Prepare a session for a synthetic source or a dedicated disc")
-    sources = plan.add_mutually_exclusive_group(required=True)
+    plan = subparsers.add_parser("plan", help="Prepare and check a session without writing to the disc")
+    sources = plan.add_mutually_exclusive_group()
     sources.add_argument("--fixture", choices=FIXTURES, help="Select a synthetic disc layout")
     sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A disc")
     sources.add_argument("--blank-test-disc", action="store_true", help="Prepare session A for a blank test disc")
     plan.add_argument("paths", nargs="*", metavar="PATH")
     build = subparsers.add_parser("build", help="Generate and verify the planned offline append image")
     build.add_argument("--plan", type=Path, required=True)
-    append = subparsers.add_parser("append", help="Confirm and attempt one physical write to a dedicated test disc")
+    append = subparsers.add_parser("append", help="Confirm and write one prepared session")
     append.add_argument("--plan", type=Path, required=True)
-    verify = subparsers.add_parser("verify", help="Read back a dedicated disc after an append attempt")
+    verify = subparsers.add_parser("verify", help="Read back a previously attempted session")
     verify.add_argument("--plan", type=Path, required=True)
     for command in (burn, inspect, plan, build, append, verify):
         command.add_argument("--json", action="store_true", help="Print one versioned JSON result")
@@ -100,8 +103,9 @@ def emit(result, json_output):
             hint = f"Wait until the original disc is available, then run {verify}."
         elif result["status"] == "write_unknown":
             hint = f"Check the original disc with {verify} before attempting any further writes."
-        elif hint is None:
-            hint = f"Check the original disc with {verify} and keep the verified image for diagnosis."
+        else:
+            next_step = f"To check this write again, run {verify} with the original disc."
+            hint = f"{hint} {next_step}" if hint else next_step
     if json_output:
         report = {"schema_version": SCHEMA_VERSION, "reason": None, **result}
         if hint:
@@ -165,9 +169,19 @@ def emit_dedicated_summary(summary, stream):
     session = (f"Session {summary['source_session']} → {summary['target_session']}" if summary['source_session']
                else "First session")
     print(f"{session} · LBA {summary['target_lba']} · keep open", file=stream)
-    print(f"New files {summary['new_files']}", file=stream)
-    print(f"Prepared {summary['image_blocks']} blocks, budget {summary['budget_blocks']} of "
-          f"{summary['free_blocks']} free blocks · volume {summary['volume_label']}", file=stream)
+    retained = summary.get("retained_files")
+    files = f"Add {summary['new_files']} files"
+    if retained is not None and summary["source_session"]:
+        files = f"Keep {retained} files · {files}"
+    print(files, file=stream)
+    selected = summary.get("selected_names", [])
+    if selected:
+        names = ", ".join(repr(name) for name in selected[:6])
+        suffix = f" and {len(selected) - 6} more" if len(selected) > 6 else ""
+        print(f"Selected {names}{suffix}", file=stream)
+    mib = BLOCK / (1024 * 1024)
+    print(f"Budget {summary['budget_blocks'] * mib:.1f} MiB of {summary['free_blocks'] * mib:.1f} MiB free "
+          f"· prepared {summary['image_blocks']} blocks · volume {summary['volume_label']}", file=stream)
     print(f"SHA-256 {summary['image_sha256']}", file=stream)
     print(f"Plan {summary['plan_path']}", file=stream)
 
@@ -188,6 +202,9 @@ def confirm_write(summary):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        arguments().print_help()
+        return 0
     json_output = "--json" in argv[:argv.index("--")] if "--" in argv else "--json" in argv
     if argv and argv[0] not in COMMANDS and argv[0] not in ("--help", "-h", "--version"):
         argv = ["burn", *argv]
@@ -196,6 +213,7 @@ def main(argv=None):
         if args.command == "burn":
             from physical import burn_selected
             require_confirmation_terminal()
+            print("Checking the disc and preparing your files…", file=sys.stderr, flush=True)
             result = burn_selected(args.paths, confirm_write)
         elif args.command == "inspect":
             result = inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
@@ -206,16 +224,20 @@ def main(argv=None):
                 from physical import prepare_first_plan
                 result = prepare_first_plan()
             elif not args.paths:
-                raise CliError("USAGE", "Select at least one file or directory to append.")
+                raise CliError("USAGE", "Select at least one file or directory.")
             elif args.test_disc:
                 from physical import prepare_plan
                 result = prepare_plan(args.paths)
-            else:
+            elif args.fixture:
                 result = create_plan(args.fixture, args.paths)
+            else:
+                from physical import prepare_selected
+                result = prepare_selected(args.paths)
         elif args.command == "build":
             result = build_plan(args.plan.absolute())
         elif args.command == "append":
             from physical import append_once
+            require_confirmation_terminal()
             result = append_once(args.plan.absolute(), confirm_write)
         else:
             from physical import verify_plan
@@ -230,7 +252,7 @@ def main(argv=None):
         elif isinstance(error, InvalidImage):
             reason, message = "IMAGE_VALIDATION_FAILED", str(error)
         elif isinstance(error, FileNotFoundError) and error.filename == "xorriso":
-            reason, message = "MISSING_XORRISO", "xorriso is required for synthetic image generation."
+            reason, message = "MISSING_XORRISO", "SameDisc needs xorriso to prepare the files for writing."
         elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
             reason, message = "WORKSPACE_FULL", "This Mac ran out of space for the plan or image."
         else:
@@ -241,4 +263,4 @@ def main(argv=None):
         emit({"status": "rejected", "reason": reason, "message": message, **details}, json_output)
         return 2 if reason == "USAGE" else 1
     emit(result, args.json)
-    return 1 if result["status"] in ("verify_failed", "write_unknown", "not_written", "write_in_progress") else 0
+    return 1 if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown", "not_written", "write_in_progress") else 0

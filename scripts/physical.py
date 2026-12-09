@@ -108,7 +108,6 @@ def _budget(image, blocks, source, disc):
 def _summary(plan_path, plan):
     disc = plan["disc"]
     kind = plan["kind"]
-    first = kind in FIRST_KINDS
     labels = {FIRST_PLAN_KIND: "Blank test disc for SameDisc session A", PLAN_KIND: "SameDisc session A test fixture",
               FIRST_DATA_PLAN_KIND: "Blank data disc", DATA_PLAN_KIND: "Open data disc"}
     label = labels[kind]
@@ -122,6 +121,7 @@ def _summary(plan_path, plan):
             "free_blocks": disc["free_blocks"], "budget_blocks": plan["budget_blocks"],
             "image_blocks": plan["image_blocks"], "image_sha256": plan["image_sha256"],
             "new_files": len(SESSIONS[0]) if kind == FIRST_PLAN_KIND else len(plan["files"]),
+            "retained_files": plan.get("retained_files", 0 if kind in FIRST_KINDS else None),
             "keep_open": True, "volume_label": FIRST_VOLUME_ID if kind == FIRST_PLAN_KIND else APPEND_VOLUME_ID}
 
 
@@ -151,6 +151,7 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
                 "kind": PLAN_KIND if fixture else DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
+                "retained_files": sum(not entry.directory for entry in previous.values()),
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
         if medium == "DVD-R":
             plan["source_metadata_sha256"] = metadata_digest(metadata)
@@ -196,19 +197,29 @@ def prepare_first_plan(paths=None):
         raise
 
 
-def burn_selected(paths, confirm):
+def prepare_selected(paths):
     try:
         snapshot = current_disc()
     except DiscStatusError as error:
         if error.reason != "BLANK_DISC":
             raise
-        prepared = prepare_first_plan(paths)
-    else:
-        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False)
+        return prepare_first_plan(paths)
+    return prepare_plan(paths, snapshot=snapshot, fixture=False)
 
+
+def burn_selected(paths, confirm):
+    prepared = prepare_selected(paths)
     path = Path(prepared["plan_path"])
-    result = append_once(path, confirm)
+    try:
+        result = append_once(path, confirm)
+    except (KeyboardInterrupt, CliError, InvalidImage, OSError, subprocess.SubprocessError):
+        _discard_unstarted(path, prepared)
+        raise
+    if result["status"] == "cancelled" and _discard_unstarted(path, prepared):
+        result.pop("plan_path")
     # macOS can briefly report busy or no media while the written disc is being rediscovered.
+    if result["status"] == "awaiting_readback":
+        print("Waiting for the disc to become readable…", file=sys.stderr, flush=True)
     deadline = monotonic() + READBACK_GRACE_SECONDS
     try:
         while result["status"] == "awaiting_readback" and monotonic() < deadline:
@@ -236,6 +247,8 @@ def _load_ready(path):
         raise CliError("INVALID_PLAN", "Use a verified optical disc write plan.")
     if plan.get("plan_id") != plan_digest(plan):
         raise CliError("PLAN_CHANGED", "The approved plan contents changed.")
+    if "retained_files" in plan and (type(plan["retained_files"]) is not int or plan["retained_files"] < 0):
+        raise CliError("INVALID_PLAN", "The retained file count is invalid.")
     disc = plan["disc"]
     medium = disc.get("medium")
     dvd_r = medium == "DVD-R"
@@ -280,6 +293,8 @@ def _check_ready(plan_path, plan):
     source, previous, ranges = None, {}, []
     if plan["kind"] not in FIRST_KINDS:
         source, metadata, previous, ranges = _verify_source(snapshot, fixture=plan["kind"] == PLAN_KIND)
+        if "retained_files" in plan and plan["retained_files"] != sum(not entry.directory for entry in previous.values()):
+            raise CliError("DISC_CHANGED", "The original directory count changed after planning.")
         if disc["medium"] == "DVD-R" and metadata_digest(metadata) != plan["source_metadata_sha256"]:
             raise CliError("DISC_CHANGED", "The source DVD-R directory changed after planning.")
     if plan["kind"] == FIRST_PLAN_KIND:
@@ -342,13 +357,12 @@ def _ignore_terminal_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
-def _burn_image(image, lock_fd, *, mount=False):
+def _burn_image(image, lock_fd):
     print("Writing the approved disc session. Wait for readback before ejecting the disc.", file=sys.stderr, flush=True)
     # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
     with _ignore_terminal_interrupts():
-        completion = ["-mount"] if mount else []
         return subprocess.run(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
-                               "-noerase", "-verify", *completion, str(image)], capture_output=True, stdin=subprocess.DEVNULL,
+                               "-noerase", "-verify", "-mount", str(image)], capture_output=True, stdin=subprocess.DEVNULL,
                               start_new_session=True, pass_fds=(lock_fd,))
 
 
@@ -362,6 +376,17 @@ def _attempt_path(plan):
 def _ensure_unused(plan):
     if os.path.lexists(_attempt_path(plan)):
         raise CliError("ATTEMPT_EXISTS", "A write was already attempted for this plan. Use verify --plan to check the disc.")
+
+
+def _discard_unstarted(plan_path, plan):
+    """Remove a plan owned by this invocation only if no write has claimed it."""
+    try:
+        with _drive_lock():
+            _ensure_unused(plan)
+            shutil.rmtree(plan_path.parent)
+    except (OSError, CliError):
+        return False
+    return True
 
 
 def _record_outcome(plan, *, burn_started, native_exit=None, reason=None):
@@ -378,7 +403,9 @@ def append_once(plan_path, confirm):
     plan = _load_ready(plan_path)
     _ensure_unused(plan)
     _check_ready(plan_path, plan)
-    if not confirm(_summary(plan_path, plan)):
+    summary = _summary(plan_path, plan)
+    summary["selected_names"] = [Path(path).name for path in plan["inputs"]]
+    if not confirm(summary):
         return {"status": "cancelled", "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
 
     with _drive_lock() as lock_fd:
@@ -417,8 +444,7 @@ def _attempt_write(image, plan_path, plan, lock_fd):
         _record_outcome(plan, burn_started=False, reason=reason)
         return {"status": "not_written", "reason": reason, "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
     try:
-        options = {"mount": True} if plan["disc"]["medium"] == "DVD-R" else {}
-        native_exit = _burn_image(image, lock_fd, **options).returncode
+        native_exit = _burn_image(image, lock_fd).returncode
     except (OSError, subprocess.SubprocessError):
         native_exit = None
     reason = "WRITE_RESULT_UNAVAILABLE" if native_exit is None else "NATIVE_WRITE_FAILED" if native_exit else None

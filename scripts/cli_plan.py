@@ -73,7 +73,11 @@ def input_manifest(paths, original):
 
     for value in paths:
         source = Path(os.path.abspath(value))
-        visit(source, source.name)
+        try:
+            visit(source, source.name)
+        except (FileNotFoundError, PermissionError) as error:
+            name = Path(error.filename).name if error.filename else source.name
+            raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error
     if not files and not (directories - original.keys()):
         raise CliError("NO_ADDITIONS", "Select a new file or directory to append.")
     return files, sorted(directories)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise confirmation and real sector verification using a file-backed test drive."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
@@ -182,6 +182,10 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
             assert physical.verify_plan(path)["native_exit"] == native_exit
             return
         assert report["status"] == "awaiting_readback"
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main(["verify", "--plan", str(path), "--json"]) == 1
+        pending = json.loads(stdout.getvalue())
+        assert pending["status"] == "awaiting_readback" and "verify --plan" in pending["hint"]
         drive.ejected = False
         drive.device = "disk5"
         report = physical.verify_plan(path)
@@ -206,7 +210,7 @@ def test_interrupt(work):
 
     def command(args, **kwargs):
         assert args[0] == "/usr/bin/drutil" and kwargs["start_new_session"] is True
-        assert "-appendable" in args and "-noerase" in args
+        assert "-appendable" in args and "-noerase" in args and "-mount" in args and "-eject" not in args
         assert kwargs["stdin"] == subprocess.DEVNULL and "timeout" not in kwargs
         script = "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); print('done')"
         fd, = kwargs["pass_fds"]
@@ -324,8 +328,8 @@ def test_default_burn(work):
     drive_info = drive.snapshot()[0]["drive"]
     blank = {"drive": drive_info, "device": drive.device, "medium": "CD-R", "session": 0, "next_lba": 0,
              "free_blocks": FREE_BLOCKS, "insertion_sha256": "a" * 64}
-    first = work / "首刻.txt"
-    extra = work / "续刻.txt"
+    first = work / "首刻 文件.txt"
+    extra = work / "续刻 文件.txt"
     first.write_bytes(b"user-selected first file\n")
     extra.write_bytes(b"user-selected later file\n")
     real_run = subprocess.run
@@ -358,11 +362,21 @@ def test_default_burn(work):
         drive.ejected = True
         return subprocess.CompletedProcess("mock first write", 0)
 
+    confirm_write = cli.confirm_write
+
     def approve(summary):
         assert summary["keep_open"] and summary["new_files"] == 1
         assert summary["source_session"] == drive.writes
         assert summary["target_session"] == drive.writes + 1
-        return True
+        assert summary["retained_files"] == drive.writes
+        assert summary["selected_names"] == [extra.name if drive.writes else first.name]
+        action = "APPEND" if drive.writes else "WRITE"
+        answer = f"{action} {summary['plan_id'][:12]}\n"
+        with (mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)),
+              redirect_stderr(StringIO()) as prompt):
+            accepted = confirm_write(summary)
+        assert "Selected" in prompt.getvalue() and summary["selected_names"][0] in prompt.getvalue()
+        return accepted
 
     def burn(path, expected):
         with redirect_stdout(StringIO()) as stdout:
@@ -381,8 +395,9 @@ def test_default_burn(work):
           mock.patch("physical.subprocess.check_output", return_value=b"1  vendor Test Optical Drive  1 USB Unsupported\n"),
           mock.patch("physical.sleep", side_effect=lambda _: setattr(drive, "ejected", False)) as settle,
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True))):
-        with mock.patch("cli.confirm_write", return_value=False):
-            burn(first, "cancelled")
+        with mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: "\n")):
+            assert "plan_path" not in burn(first, "cancelled")
+        assert not list(physical._application_root().glob("cd-r-*"))
         assert drive.writes == 0
 
         def change_input(_):
@@ -392,10 +407,16 @@ def test_default_burn(work):
         with mock.patch("cli.confirm_write", side_effect=change_input), redirect_stdout(StringIO()) as stdout:
             assert cli.main([str(first), "--json"]) == 1
         assert json.loads(stdout.getvalue())["reason"] == "INPUT_CHANGED" and drive.writes == 0
+        assert not list(physical._application_root().glob("cd-r-*"))
         first.write_bytes(b"user-selected first file\n")
         with mock.patch("cli.confirm_write", side_effect=approve):
             written = burn(first, "verified")
             assert written["session"] == 1 and written["files"] == 1
+            with redirect_stdout(StringIO()) as stdout:
+                assert cli.main(["plan", str(extra), "--json"]) == 0
+            preview = json.loads(stdout.getvalue())
+            assert preview["retained_files"] == 1 and preview["target_session"] == 2 and drive.writes == 1
+            assert Path(preview["plan_path"]).is_file()
             written = burn(extra, "verified")
             assert written["session"] == 2 and written["files"] == 2
     assert drive.writes == 2 and settle.call_count == 2
