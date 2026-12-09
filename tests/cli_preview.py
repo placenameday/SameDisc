@@ -41,6 +41,7 @@ def check_build(work, fixture, source_format):
     built = cli(work, "build", "--plan", str(plan))
     image = Path(built["image_path"])
     assert built["status"] == "verified" and image.stat().st_mode & 0o077 == 0
+    assert result["volume_label"] == built["volume_label"] == "SAMEDISC"
     assert built["image_sha256"] == sha256(image.read_bytes()).hexdigest()
 
     source_image = plan.parent / "fixture.iso"
@@ -84,6 +85,12 @@ def check_rejections(work):
     cli(work, "build", "--plan", str(plan), reason="INPUT_CHANGED")
     assert not (plan.parent / "session.iso").exists()
     new.write_bytes(b"original")
+    original_plan = plan.read_text(encoding="utf-8")
+    changed_plan = json.loads(original_plan)
+    changed_plan["fixture"] = "nero"
+    plan.write_text(json.dumps(changed_plan), encoding="utf-8")
+    cli(work, "build", "--plan", str(plan), reason="PLAN_CHANGED")
+    plan.write_text(original_plan, encoding="utf-8")
     with (plan.parent / "fixture.iso").open("ab") as handle:
         handle.write(bytes(BLOCK))
     cli(work, "build", "--plan", str(plan), reason="SOURCE_CHANGED")

@@ -30,10 +30,11 @@ python3 tests/offline_sessions.py
 python3 tests/offline_sessions.py --backend xorrisofs
 python3 tests/windows_mastered_import.py
 python3 tests/cli_preview.py
+python3 tests/preview_boundaries.py
 python3 tests/macos_visibility.py
 ```
 
-前四条生成并校验本地合成镜像，覆盖 Mode 1、XA Form 1、中文名、混合区段和 CLI 的计划校验。最后一条在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
+这些测试覆盖 Mode 1、XA Form 1、中文名、混合区段、计划校验和设备状态脱敏。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
 
 提交问题时请提供可复现的合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
 

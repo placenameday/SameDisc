@@ -7,9 +7,12 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-import unicodedata
 
 from iso9660 import BLOCK, CD_DATA_PAYLOAD, InvalidImage, descriptors, hash_entry, tree, verify_path_tables
+from joliet_names import check_name, validate_names
+
+
+APPEND_VOLUME_ID = "SAMEDISC"
 
 
 def validate_range(lba, count, ranges):
@@ -18,14 +21,14 @@ def validate_range(lba, count, ranges):
 
 
 def read_trees(read, validate, start, *, allow_unpadded_directories=False):
-    iso, joliet = descriptors(read, start)
+    iso, joliet = descriptors(read, start, data_only=True)
     if not joliet:
         raise InvalidImage("missing Joliet descriptor")
     supplementary = joliet[max(joliet)]
     iso_root, primary_entries = tree(read, validate, iso, joliet=False, max_directory_blocks=128,
-                                     allow_unpadded_directories=allow_unpadded_directories)
+                                     allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
     joliet_root, joliet_entries = tree(read, validate, supplementary, joliet=True, max_directory_blocks=128,
-                                      allow_unpadded_directories=allow_unpadded_directories)
+                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
     verify_path_tables(read, iso, iso_root, primary_entries, joliet=False)
     verify_path_tables(read, supplementary, joliet_root, joliet_entries, joliet=True)
     return (iso_root, joliet_root), primary_entries, joliet_entries
@@ -57,6 +60,7 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
         return metadata[lba]
 
     _, iso, joliet = read_trees(read, validate, source.start, allow_unpadded_directories=source.mode == 2)
+    validate_names(joliet)
     if payload_extents(iso) != payload_extents(joliet):
         raise InvalidImage("the original ISO and Joliet reference different file data")
     if expected_files is not None and sum(not entry.directory for entry in joliet.values()) != expected_files:
@@ -65,10 +69,9 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
         for entry in entries.values():
             if not entry.directory and any(entry.lba <= lba < entry.lba + entry.blocks for lba in metadata):
                 raise InvalidImage("a captured metadata block overlaps a file extent")
-    if added_name is not None and any(
-        unicodedata.normalize("NFC", path.split("/")[0]).casefold() == added_name.casefold() for path in joliet
-    ):
-        raise InvalidImage("the synthetic test file name conflicts with an existing path")
+    if added_name is not None:
+        check_name(added_name)
+        validate_names([*joliet, added_name])
     return metadata, joliet, old_ranges
 
 
@@ -98,6 +101,8 @@ def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volu
         "-volid", volume_id, "-map", str(mapped), destination, "-commit", "-end",
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
+    if b"el-torito" in result.stderr.lower():
+        raise InvalidImage("xorriso reported boot metadata outside supported append formats")
     if result.returncode:
         known = [signal for signal in
                  ("No ISO image", "Cannot read", "Cannot retrieve", "FAILURE", "FATAL",
@@ -108,7 +113,8 @@ def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volu
     output.chmod(0o600)
 
 
-def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id="SAMEDISC"):
+def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id=APPEND_VOLUME_ID):
+    check_name(added_name)
     with TemporaryDirectory(dir=private) as temp:
         source_map = Path(temp) / "metadata.iso"
         synthetic = Path(temp) / added_name
@@ -118,15 +124,16 @@ def generate_image(output, private, metadata, source, next_lba, *, added_name, a
 
 
 def verify_image(output, previous, old_ranges, start, *, added_name, added_data):
-    length = output.stat().st_size
-    if not length or length % BLOCK:
-        raise InvalidImage("image length is not a positive multiple of 2048 bytes")
-    blocks = length // BLOCK
-    new_range = (start, start + blocks)
     if start < old_ranges[-1][1]:
         raise InvalidImage("new session layout overlaps an existing session")
 
     with output.open("rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not before.st_size or before.st_size % BLOCK:
+            raise InvalidImage("image length is not a positive multiple of 2048 bytes")
+        blocks = before.st_size // BLOCK
+        new_range = (start, start + blocks)
+
         def validate(lba, count):
             validate_range(lba, count, [*old_ranges, new_range])
 
@@ -140,6 +147,7 @@ def verify_image(output, previous, old_ranges, start, *, added_name, added_data)
             return block
 
         roots, iso, joliet = read_trees(read, validate, start)
+        validate_names(joliet)
         if any(not start <= root.lba < start + blocks for root in roots):
             raise InvalidImage("session root does not lie inside the add-on")
         if set(joliet) != set(previous) | {added_name}:
@@ -153,5 +161,13 @@ def verify_image(output, previous, old_ranges, start, *, added_name, added_data)
         if (test_entry.directory or test_entry.size != len(added_data)
                 or hash_entry(read, test_entry) != sha256(added_data).hexdigest()):
             raise InvalidImage("new file data differ")
-    with output.open("rb") as handle:
-        return blocks, file_digest(handle, "sha256").hexdigest()
+        return blocks, verified_digest(handle, before)
+
+
+def verified_digest(handle, before):
+    handle.seek(0)
+    digest = file_digest(handle, "sha256").hexdigest()
+    after = os.fstat(handle.fileno())
+    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise InvalidImage("append image changed during verification")
+    return digest

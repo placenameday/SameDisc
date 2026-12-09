@@ -5,6 +5,7 @@ import plistlib
 import re
 import subprocess
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import ExpatError
 
 from iso9660 import RAW_BLOCK, InvalidImage
 
@@ -28,7 +29,16 @@ class Track:
 
 
 def commands(*args):
-    return subprocess.run(args, capture_output=True, timeout=30, check=True).stdout
+    allowed = args in (("/usr/bin/drutil", "status", "-xml"),
+                       ("/usr/sbin/diskutil", "list", "-plist", "external", "physical"))
+    if len(args) == 4 and args[:3] == ("/usr/sbin/diskutil", "info", "-plist"):
+        allowed = bool(re.fullmatch(r"(?:/dev/)?disk[0-9]+(?:s[0-9]+)*", args[3]))
+    if not allowed:
+        raise DiscStatusError("UNSUPPORTED_DEVICE_QUERY", "Only read-only optical device queries are allowed.")
+    try:
+        return subprocess.run(args, capture_output=True, timeout=30, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DiscStatusError("DEVICE_UNAVAILABLE", "Could not query the optical device.") from error
 
 
 def disk_info(device):
@@ -42,6 +52,16 @@ def xml_status():
 
 
 def current_cd():
+    try:
+        return _current_cd()
+    except DiscStatusError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, ET.ParseError, ExpatError,
+            plistlib.InvalidFileException) as error:
+        raise DiscStatusError("BAD_DEVICE_RESPONSE", "The optical device returned incomplete or invalid status.") from error
+
+
+def _current_cd():
     status = xml_status().findall("statusfordevice")
     if not status:
         raise DiscStatusError("NO_DRIVE", "No optical drive found.")
@@ -52,8 +72,10 @@ def current_cd():
     media = state.find("mediaInfo")
     if state.find("mediaIsInTransition") is not None or state.find("mediaIsBusy") is not None:
         raise DiscStatusError("DEVICE_BUSY", "The optical drive is busy. Try again when it is idle.")
-    if state.find("mediaIsPresent") is None or media is None:
+    if state.find("mediaIsPresent") is None:
         raise DiscStatusError("NO_DISC", "Insert a CD-R and try again.")
+    if media is None:
+        raise DiscStatusError("UNRECOGNIZED_DISC", "The drive did not identify the inserted disc.")
     if media.find("mediaType").get("value") != "CD-R":
         raise DiscStatusError("UNSUPPORTED_MEDIA", "This preview inspects CD-R media.")
 
@@ -63,7 +85,9 @@ def current_cd():
         if item.get("Content") == "CD_partition_scheme"
     ]
     if len(cd_disks) != 1:
-        raise InvalidImage("expected one external CD whole disk")
+        if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
+            raise DiscStatusError("BLANK_DISC", "The inserted CD-R has no recorded session.")
+        raise DiscStatusError("UNRECOGNIZED_DISC", "macOS did not report a unique CD-R device.")
     device = cd_disks[0]
     if not re.fullmatch(r"disk[0-9]+", device):
         raise InvalidImage("unexpected macOS disk identifier")
@@ -84,22 +108,28 @@ def current_cd():
             track.find("damaged") is not None, None if nwa is None else int(nwa.get("blockAddress")),
         ))
     if not tracks:
+        if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
+            raise DiscStatusError("BLANK_DISC", "The inserted CD-R has no recorded session.")
         raise InvalidImage("no track geometry reported")
     identity = media.find("discInfo/discInfoBlock/discIdentification")
     if identity is None:
         raise InvalidImage("disc identity unavailable for the before/after check")
+    appendable = media.find("appendable") is not None
+    free = media.find("freeSpace")
+    optional_drive_fields = {}
+    for key, tag, attr in (("vendor", "vendor", "name"), ("model", "product", "name"),
+                           ("firmware", "firmware", "revision"), ("bus", "interconnect", "name"),
+                           ("support", "support", "level")):
+        element = drive.find(tag)
+        optional_drive_fields[key] = element.get(attr) if element is not None else None
     summary = {
         "whole_disk": device,
         "reported_block_bytes": info["DeviceBlockSize"],
-        "drive": {key: drive.find(tag).get(attr) for key, tag, attr in (
-            ("vendor", "vendor", "name"), ("model", "product", "name"),
-            ("firmware", "firmware", "revision"), ("bus", "interconnect", "name"),
-            ("support", "support", "level"),
-        )},
-        "medium": "CD-R", "appendable": media.find("appendable") is not None,
+        "drive": optional_drive_fields,
+        "medium": "CD-R", "appendable": appendable,
         "recorded_tracks": sum(not track.blank for track in tracks),
         "recorded_sessions": len({track.session for track in tracks if not track.blank}),
-        "free_blocks": int(media.find("freeSpace").get("blockCount")),
+        "free_blocks": 0 if free is None and not appendable else int(free.get("blockCount")),
         "nwa": [track.next_lba for track in tracks if track.blank and track.next_lba is not None],
     }
     return summary, tracks, identity.get("value")

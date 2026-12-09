@@ -1,15 +1,16 @@
 """Build a verified, file-backed SameDisc append image."""
 
 from functools import lru_cache
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 import stat
 from tempfile import TemporaryDirectory
 
-from iso9660 import BLOCK, InvalidImage, hash_entry
+from iso9660 import BLOCK, InvalidImage, descriptors, hash_entry
+from joliet_names import validate_names
 from session_image import (
-    _run_xorriso, _write_metadata_source, payload_extents, read_trees, validate_range,
+    APPEND_VOLUME_ID, _run_xorriso, _write_metadata_source, payload_extents, read_trees, validate_range, verified_digest,
 )
 
 
@@ -40,10 +41,10 @@ def _copy_staged(source, target, expected_hash):
 
 def _verify_append(image, start, previous, old_ranges, additions, expected):
     with image.open("rb") as handle:
-        length = os.fstat(handle.fileno()).st_size
-        if not length or length % BLOCK:
+        before = os.fstat(handle.fileno())
+        if not before.st_size or before.st_size % BLOCK:
             raise InvalidImage("image length is not a positive multiple of 2048 bytes")
-        blocks = length // BLOCK
+        blocks = before.st_size // BLOCK
         new_ranges = [(start, start + blocks)]
         all_ranges = [*old_ranges, *new_ranges]
 
@@ -60,6 +61,10 @@ def _verify_append(image, start, previous, old_ranges, additions, expected):
             return block
 
         _, iso, joliet = read_trees(read, validate, start)
+        validate_names(joliet)
+        primary, _ = descriptors(read, start, data_only=True)
+        if primary[40:72].rstrip(b" ") != APPEND_VOLUME_ID.encode("ascii"):
+            raise InvalidImage("the generated volume label differs from the planned label")
         if {path: entry.directory for path, entry in joliet.items()} != expected:
             raise InvalidImage("the new Joliet tree differs from the expected paths or types")
         for path, old in previous.items():
@@ -74,8 +79,7 @@ def _verify_append(image, start, previous, old_ranges, additions, expected):
                 validate_range(entry.lba, entry.blocks, new_ranges)
             if hash_entry(read, entry) != expected_hash:
                 raise InvalidImage(f"new file SHA-256 mismatch: {path!r}")
-        handle.seek(0)
-        return blocks, file_digest(handle, "sha256").hexdigest()
+        return blocks, verified_digest(handle, before)
 
 
 def build_append_image(output, metadata, source, next_lba, previous, old_ranges, additions, directories):
@@ -95,6 +99,8 @@ def build_append_image(output, metadata, source, next_lba, previous, old_ranges,
     expected = {path: entry.directory for path, entry in previous.items()}
     expected.update(dict.fromkeys(mapped, True))
     expected.update(dict.fromkeys(additions, False))
+    validate_names(expected)
+    descriptors(metadata.__getitem__, source.start, data_only=True)
 
     with TemporaryDirectory(dir=output.parent, prefix=".append-image-") as temporary:
         work = Path(temporary)
@@ -108,7 +114,7 @@ def build_append_image(output, metadata, source, next_lba, previous, old_ranges,
         metadata_source = work / "metadata.iso"
         image = work / "append.iso"
         _write_metadata_source(metadata_source, metadata, source)
-        _run_xorriso(image, metadata_source, source, next_lba, staging, "/", "SAMEDISC")
+        _run_xorriso(image, metadata_source, source, next_lba, staging, "/", APPEND_VOLUME_ID)
         result = _verify_append(image, next_lba, previous, old_ranges, additions, expected)
         # Linking publishes the verified file atomically and rejects a concurrent output.
         os.link(image, output)

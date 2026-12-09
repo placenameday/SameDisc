@@ -1,5 +1,6 @@
 """Construct ordinary file-backed, synthetic CD-R input for the CLI and tests."""
 
+from hashlib import file_digest
 import os
 import stat
 import subprocess
@@ -13,6 +14,10 @@ from sessions import SESSIONS, make_source
 FIXTURES = {"nero": 1, "windows": 2}
 NEXT_LBA = 12008
 FREE_BLOCKS = 200000
+
+
+class FixtureChanged(InvalidImage):
+    pass
 
 
 def directory_records(block):
@@ -79,12 +84,17 @@ def make_disc(work, fixture):
     return image
 
 
-def read_disc(image, fixture):
+def read_disc(image, fixture, *, expected_sha256=None):
     with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         info = os.fstat(handle.fileno())
         length = info.st_size
         if not stat.S_ISREG(info.st_mode):
             raise InvalidImage("the synthetic source is not a regular file")
+        if expected_sha256 is not None:
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise FixtureChanged("The synthetic source is not private to its owner.")
+            if file_digest(handle, "sha256").hexdigest() != expected_sha256:
+                raise FixtureChanged("The synthetic source image changed after planning.")
         if length == 0 or length % BLOCK:
             raise InvalidImage("invalid synthetic image length")
         source = Track(1, 1, 0, length // BLOCK, FIXTURES[fixture], False, False, None)
@@ -99,4 +109,7 @@ def read_disc(image, fixture):
         metadata, original, ranges = capture_session_metadata(
             [source], read_raw, source_session=1, expected_files=len(SESSIONS[0]), added_name=None,
         )
+        after = os.fstat(handle.fileno())
+        if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise FixtureChanged("The synthetic source changed during metadata capture.")
     return source, metadata, original, ranges

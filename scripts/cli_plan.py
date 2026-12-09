@@ -1,17 +1,17 @@
 """Create and build private, file-backed preview plans."""
 
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 from tempfile import TemporaryDirectory, mkdtemp
-import unicodedata
 
-from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
+from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, FixtureChanged, make_disc, read_disc
 from iso9660 import BLOCK
+from joliet_names import JolietNameError, check_name, path_key, validate_names
+from session_image import APPEND_VOLUME_ID
 
 
 SCHEMA_VERSION = 1
@@ -24,19 +24,6 @@ class CliError(ValueError):
     def __init__(self, reason, message):
         super().__init__(message)
         self.reason = reason
-
-
-def path_key(name):
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
-
-
-def check_name(name):
-    if (not name or len(name) > 64 or name.endswith((".", " ")) or name in (".", "..")
-            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
-            or re.search(r";[0-9]+$", name)
-            or any(ord(char) > 0xFFFF or 0xD800 <= ord(char) <= 0xDFFF for char in name)
-            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0].rstrip(" "), re.IGNORECASE)):
-        raise CliError("UNSUPPORTED_NAME", f"Joliet/Windows cannot preserve this name: {name!r}")
 
 
 def file_state(path, *, private=False):
@@ -56,6 +43,7 @@ def file_state(path, *, private=False):
 
 
 def input_manifest(paths, original):
+    validate_names(original)
     existing = {path_key(path): (path, entry.directory) for path, entry in original.items()}
     known = existing.copy()
     files = {}
@@ -99,6 +87,12 @@ def write_plan(path, plan):
         handle.write("\n")
 
 
+def plan_digest(plan):
+    canonical = json.dumps({key: value for key, value in plan.items() if key != "plan_id"},
+                           sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("ascii")).hexdigest()
+
+
 def load_plan(path):
     private_workspace(path.parent)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as handle:
@@ -110,11 +104,14 @@ def load_plan(path):
         except (ValueError, UnicodeError) as error:
             raise CliError("INVALID_PLAN", "The plan is not valid JSON.") from error
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
-            or plan.get("plan_id") != path.parent.name or not isinstance(plan.get("fixture"), str)
+            or plan.get("workspace_id") != path.parent.name or not isinstance(plan.get("fixture"), str)
             or plan["fixture"] not in FIXTURES or not isinstance(plan.get("inputs"), list)
+            or not isinstance(plan.get("source_sha256"), str)
             or not plan["inputs"] or any(not isinstance(value, str) or "\0" in value or not os.path.isabs(value)
                                          for value in plan["inputs"])):
         raise CliError("INVALID_PLAN", "The plan does not match the supported synthetic format.")
+    if plan.get("plan_id") != plan_digest(plan):
+        raise CliError("PLAN_CHANGED", "The plan contents changed. Create a new plan.")
     return plan
 
 
@@ -135,14 +132,17 @@ def create_plan(fixture, paths):
             raise CliError("INSUFFICIENT_SPACE", "The estimate exceeds the synthetic disc capacity.")
         _, source_sha256 = file_state(image, private=True)
         plan_path = workspace / "plan.json"
-        write_plan(plan_path, {"schema_version": SCHEMA_VERSION, "plan_id": workspace.name,
-                               "fixture": fixture, "source_sha256": source_sha256,
-                               "inputs": paths, "files": files, "directories": directories})
-        return {"status": "planned", "plan_id": workspace.name, "plan_path": str(plan_path),
+        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
+                "fixture": fixture, "source_sha256": source_sha256,
+                "volume_label": APPEND_VOLUME_ID,
+                "inputs": paths, "files": files, "directories": directories}
+        plan["plan_id"] = plan_digest(plan)
+        write_plan(plan_path, plan)
+        return {"status": "planned", "plan_id": plan["plan_id"], "plan_path": str(plan_path),
                 "fixture": fixture, "source_format": MODE_NAMES[source.mode], "target_lba": NEXT_LBA,
                 "old_files": sum(not entry.directory for entry in original.values()),
                 "new_files": len(files), "new_directories": len(set(directories) - original.keys()),
-                "estimated_blocks": estimate, "free_blocks": FREE_BLOCKS}
+                "estimated_blocks": estimate, "free_blocks": FREE_BLOCKS, "volume_label": APPEND_VOLUME_ID}
     except BaseException:
         shutil.rmtree(workspace)
         raise
@@ -152,15 +152,17 @@ def build_plan(plan_path):
     from append_image import build_append_image
 
     plan = load_plan(plan_path)
+    if plan.get("volume_label") != APPEND_VOLUME_ID:
+        raise CliError("INVALID_PLAN", "The planned synthetic volume label is unsupported.")
     workspace = plan_path.parent
     image = workspace / "fixture.iso"
-    _, source_sha256 = file_state(image, private=True)
-    if source_sha256 != plan.get("source_sha256"):
-        raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.")
-    source, metadata, original, ranges = read_disc(image, plan["fixture"])
+    try:
+        source, metadata, original, ranges = read_disc(image, plan["fixture"], expected_sha256=plan["source_sha256"])
+    except (FixtureChanged, OSError) as error:
+        raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.") from error
     try:
         files, directories = input_manifest(plan["inputs"], original)
-    except (CliError, OSError) as error:
+    except (CliError, JolietNameError, OSError) as error:
         raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
     if files != plan.get("files") or directories != plan.get("directories"):
         raise CliError("INPUT_CHANGED", "The selected files or directories changed. Create a new plan.")
@@ -181,4 +183,5 @@ def build_plan(plan_path):
             raise CliError("OUTPUT_EXISTS", "This plan already has an output image.") from error
     return {"status": "verified", "plan_id": plan["plan_id"], "plan_path": str(plan_path),
             "fixture": plan["fixture"], "image_path": str(output), "target_lba": NEXT_LBA,
-            "image_sha256": digest, "image_blocks": blocks, "budget_blocks": budget, "free_blocks": FREE_BLOCKS}
+            "image_sha256": digest, "image_blocks": blocks, "budget_blocks": budget, "free_blocks": FREE_BLOCKS,
+            "volume_label": APPEND_VOLUME_ID}

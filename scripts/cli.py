@@ -15,6 +15,7 @@ from cd_device import DiscStatusError, current_cd
 from cli_plan import CliError, MODE_NAMES, SCHEMA_VERSION, build_plan, create_plan
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, RAW_BLOCK, InvalidImage
+from joliet_names import JolietNameError
 from session_image import capture_session_metadata
 
 
@@ -62,11 +63,12 @@ def inspect_disc():
               "appendable": media["appendable"], "free_blocks": media["free_blocks"],
               "next_writable_lba": media["nwa"][0] if len(media["nwa"]) == 1 else None}
     if not recorded:
-        return {**report, "reason": "NO_SESSION", "message": "No recorded data session found."}
+        return {**report, "reason": "BLANK_DISC", "message": "No recorded data session found."}
     source = max(recorded, key=lambda track: track.session)
     report["session"] = source.session
     if source.damaged or source.mode not in MODE_NAMES:
-        return {**report, "reason": "UNSUPPORTED_FORMAT", "message": "The latest track is not a supported data track."}
+        return {**report, "appendable": False, "reason": "UNSUPPORTED_FORMAT",
+                "message": "The latest track is not a supported data track."}
 
     device = "/dev/r" + media["whole_disk"]
     with os.fdopen(os.open(device, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
@@ -81,7 +83,7 @@ def inspect_disc():
         except InvalidImage as error:
             if current_cd() != snapshot:
                 raise CliError("DISC_CHANGED", "The disc changed during inspection.") from error
-            return {**report, "reason": "UNSUPPORTED_FORMAT",
+            return {**report, "appendable": False, "reason": "UNSUPPORTED_FORMAT",
                     "message": "Could not verify the ISO9660/Joliet directory for the latest session."}
     if current_cd() != snapshot:
         raise CliError("DISC_CHANGED", "The disc changed during inspection.")
@@ -109,6 +111,7 @@ def emit(result, json_output):
     elif result["status"] == "planned":
         print(f"Synthetic {result['fixture']} source · keep {result['old_files']} files · add {result['new_files']} files")
         print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
+        print(f"New volume label {result['volume_label']}")
         print(f"Plan {result['plan_path']}")
     else:
         print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
@@ -129,7 +132,7 @@ def main(argv=None):
             result = build_plan(args.plan.absolute())
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
-        if isinstance(error, (CliError, DiscStatusError)):
+        if isinstance(error, (CliError, DiscStatusError, JolietNameError)):
             reason, message = error.reason, str(error)
         elif isinstance(error, InvalidImage):
             reason, message = "IMAGE_VALIDATION_FAILED", str(error)
