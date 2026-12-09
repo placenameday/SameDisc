@@ -72,41 +72,49 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
     return metadata, joliet, old_ranges
 
 
+def _write_metadata_source(source_map, metadata, source):
+    with source_map.open("xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.truncate((source.start + source.blocks) * BLOCK)
+        for lba, block in sorted(metadata.items()):
+            handle.seek(lba * BLOCK)
+            handle.write(block)
+        # libburn recognizes the sparse input as an ISO before it loads the selected session.
+        # Give it an initial descriptor set as well as the set at the real session address.
+        handle.seek(16 * BLOCK)
+        for lba in range(source.start + 16, source.start + 48):
+            descriptor = metadata[lba]
+            handle.write(descriptor)
+            if descriptor[0] == 255:
+                break
+
+
+def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volume_id):
+    command = [
+        "xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
+        "-read_fs", "norock", "-load", "sbsector", str(source.start),
+        "-grow_blindly", str(next_lba), "-indev", f"stdio:{source_map}",
+        "-outdev", f"stdio:{output}", "-rockridge", "off", "-joliet", "on",
+        "-volid", volume_id, "-map", str(mapped), destination, "-commit", "-end",
+    ]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode:
+        known = [signal for signal in
+                 ("No ISO image", "Cannot read", "Cannot retrieve", "FAILURE", "FATAL",
+                  "SORRY", "NOTE : Loading ISO image tree", "Media status : is blank",
+                  "Cannot create", "File name collision", "Failed to load")
+                 if signal.lower().encode() in result.stderr.lower()]
+        raise InvalidImage(f"xorriso failed (exit {result.returncode}); diagnostic categories: {known}")
+    output.chmod(0o600)
+
+
 def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id="SAMEDISC"):
     with TemporaryDirectory(dir=private) as temp:
         source_map = Path(temp) / "metadata.iso"
         synthetic = Path(temp) / added_name
-        with source_map.open("xb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.truncate((source.start + source.blocks) * BLOCK)
-            for lba, block in sorted(metadata.items()):
-                handle.seek(lba * BLOCK)
-                handle.write(block)
-            # libburn recognizes the sparse input as an ISO before it loads the selected session.
-            # Give it an initial descriptor set as well as the set at the real session address.
-            handle.seek(16 * BLOCK)
-            for lba in range(source.start + 16, source.start + 48):
-                descriptor = metadata[lba]
-                handle.write(descriptor)
-                if descriptor[0] == 255:
-                    break
+        _write_metadata_source(source_map, metadata, source)
         synthetic.write_bytes(added_data)
-        command = [
-            "xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
-            "-read_fs", "norock", "-load", "sbsector", str(source.start),
-            "-grow_blindly", str(next_lba), "-indev", f"stdio:{source_map}",
-            "-outdev", f"stdio:{output}", "-rockridge", "off", "-joliet", "on",
-            "-volid", volume_id, "-map", str(synthetic), "/" + added_name, "-commit", "-end",
-        ]
-        result = subprocess.run(command, capture_output=True, timeout=60)
-        if result.returncode:
-            known = [signal for signal in
-                     ("No ISO image", "Cannot read", "Cannot retrieve", "FAILURE", "FATAL",
-                      "SORRY", "NOTE : Loading ISO image tree", "Media status : is blank",
-                      "Cannot create", "File name collision", "Failed to load")
-                     if signal.lower().encode() in result.stderr.lower()]
-            raise InvalidImage(f"xorriso failed (exit {result.returncode}); diagnostic categories: {known}")
-        output.chmod(0o600)
+        _run_xorriso(output, source_map, source, next_lba, synthetic, "/" + added_name, volume_id)
 
 
 def verify_image(output, previous, old_ranges, start, *, added_name, added_data):

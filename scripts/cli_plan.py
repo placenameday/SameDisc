@@ -1,0 +1,184 @@
+"""Create and build private, file-backed preview plans."""
+
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+from tempfile import TemporaryDirectory, mkdtemp
+import unicodedata
+
+from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
+from iso9660 import BLOCK
+
+
+SCHEMA_VERSION = 1
+SESSION_OVERHEAD = 12008
+DIRECTORY_ESTIMATE = 512
+MODE_NAMES = {1: "Mode 1", 2: "Mode 2 XA Form 1"}
+
+
+class CliError(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def path_key(name):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def check_name(name):
+    if (not name or len(name) > 64 or name.endswith((".", " ")) or name in (".", "..")
+            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+            or re.search(r";[0-9]+$", name)
+            or any(ord(char) > 0xFFFF or 0xD800 <= ord(char) <= 0xDFFF for char in name)
+            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0].rstrip(" "), re.IGNORECASE)):
+        raise CliError("UNSUPPORTED_NAME", f"Joliet/Windows cannot preserve this name: {name!r}")
+
+
+def file_state(path, *, private=False):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise CliError("INVALID_INPUT", "Expected a regular local file.")
+        if private and (before.st_uid != os.getuid() or before.st_mode & 0o077):
+            raise CliError("INVALID_PLAN", "The plan and synthetic image must be private to their owner.")
+        digest = file_digest(handle, "sha256").hexdigest()
+        after = os.fstat(handle.fileno())
+        if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+            after.st_mtime_ns, after.st_ctime_ns, after.st_size
+        ):
+            raise CliError("INPUT_CHANGED", "A file changed while it was being read.")
+    return before.st_size, digest
+
+
+def input_manifest(paths, original):
+    existing = {path_key(path): (path, entry.directory) for path, entry in original.items()}
+    known = existing.copy()
+    files = {}
+    directories = set()
+
+    def visit(source, target):
+        check_name(source.name)
+        mode = source.lstat().st_mode
+        directory = stat.S_ISDIR(mode)
+        if not directory and not stat.S_ISREG(mode):
+            raise CliError("INVALID_INPUT", f"Select regular files or directories: {str(source)!r}")
+        key = path_key(target)
+        if key in known and (not directory or known[key] != (target, True)):
+            raise CliError("NAME_CONFLICT", f"This name conflicts with another disc path: {target!r}")
+        known[key] = (target, directory)
+        if directory:
+            directories.add(target)
+            for child in sorted(source.iterdir()):
+                visit(child, f"{target}/{child.name}")
+        else:
+            size, digest = file_state(source)
+            files[target] = {"path": str(source), "bytes": size, "sha256": digest}
+
+    for value in paths:
+        source = Path(os.path.abspath(value))
+        visit(source, source.name)
+    if not files and not (directories - original.keys()):
+        raise CliError("NO_ADDITIONS", "Select a new file or directory to append.")
+    return files, sorted(directories)
+
+
+def private_workspace(path):
+    mode = path.lstat()
+    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+        raise CliError("INVALID_PLAN", "Use a plan in its original private job directory.")
+
+
+def write_plan(path, plan):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(plan, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def load_plan(path):
+    private_workspace(path.parent)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise CliError("INVALID_PLAN", "Use the private plan created by SameDisc.")
+        try:
+            plan = json.load(handle)
+        except (ValueError, UnicodeError) as error:
+            raise CliError("INVALID_PLAN", "The plan is not valid JSON.") from error
+    if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
+            or plan.get("plan_id") != path.parent.name or not isinstance(plan.get("fixture"), str)
+            or plan["fixture"] not in FIXTURES or not isinstance(plan.get("inputs"), list)
+            or not plan["inputs"] or any(not isinstance(value, str) or "\0" in value or not os.path.isabs(value)
+                                         for value in plan["inputs"])):
+        raise CliError("INVALID_PLAN", "The plan does not match the supported synthetic format.")
+    return plan
+
+
+def estimate_blocks(files):
+    return sum((file["bytes"] + BLOCK - 1) // BLOCK for file in files.values()) + DIRECTORY_ESTIMATE + SESSION_OVERHEAD
+
+
+def create_plan(fixture, paths):
+    paths = [os.path.abspath(path) for path in paths]
+    workspace = Path(mkdtemp(prefix="samedisc-"))
+    try:
+        image = make_disc(workspace, fixture)
+        image.chmod(0o600)
+        source, _, original, _ = read_disc(image, fixture)
+        files, directories = input_manifest(paths, original)
+        estimate = estimate_blocks(files)
+        if estimate > FREE_BLOCKS:
+            raise CliError("INSUFFICIENT_SPACE", "The estimate exceeds the synthetic disc capacity.")
+        _, source_sha256 = file_state(image, private=True)
+        plan_path = workspace / "plan.json"
+        write_plan(plan_path, {"schema_version": SCHEMA_VERSION, "plan_id": workspace.name,
+                               "fixture": fixture, "source_sha256": source_sha256,
+                               "inputs": paths, "files": files, "directories": directories})
+        return {"status": "planned", "plan_id": workspace.name, "plan_path": str(plan_path),
+                "fixture": fixture, "source_format": MODE_NAMES[source.mode], "target_lba": NEXT_LBA,
+                "old_files": sum(not entry.directory for entry in original.values()),
+                "new_files": len(files), "new_directories": len(set(directories) - original.keys()),
+                "estimated_blocks": estimate, "free_blocks": FREE_BLOCKS}
+    except BaseException:
+        shutil.rmtree(workspace)
+        raise
+
+
+def build_plan(plan_path):
+    from append_image import build_append_image
+
+    plan = load_plan(plan_path)
+    workspace = plan_path.parent
+    image = workspace / "fixture.iso"
+    _, source_sha256 = file_state(image, private=True)
+    if source_sha256 != plan.get("source_sha256"):
+        raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.")
+    source, metadata, original, ranges = read_disc(image, plan["fixture"])
+    try:
+        files, directories = input_manifest(plan["inputs"], original)
+    except (CliError, OSError) as error:
+        raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
+    if files != plan.get("files") or directories != plan.get("directories"):
+        raise CliError("INPUT_CHANGED", "The selected files or directories changed. Create a new plan.")
+    output = workspace / "session.iso"
+    if os.path.lexists(output):
+        raise CliError("OUTPUT_EXISTS", "This plan already has an output image. Create a new plan to build again.")
+    additions = {target: (Path(file["path"]), file["sha256"]) for target, file in files.items()}
+    with TemporaryDirectory(dir=workspace, prefix=".build-") as temporary:
+        staged = Path(temporary) / "session.iso"
+        blocks, digest = build_append_image(staged, metadata, source, NEXT_LBA, original, ranges,
+                                            additions, set(directories))
+        budget = blocks + SESSION_OVERHEAD
+        if budget > FREE_BLOCKS:
+            raise CliError("INSUFFICIENT_SPACE", "The generated image exceeds the synthetic disc capacity.")
+        try:
+            os.link(staged, output)
+        except FileExistsError as error:
+            raise CliError("OUTPUT_EXISTS", "This plan already has an output image.") from error
+    return {"status": "verified", "plan_id": plan["plan_id"], "plan_path": str(plan_path),
+            "fixture": plan["fixture"], "image_path": str(output), "target_lba": NEXT_LBA,
+            "image_sha256": digest, "image_blocks": blocks, "budget_blocks": budget, "free_blocks": FREE_BLOCKS}

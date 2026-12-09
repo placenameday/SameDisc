@@ -9,6 +9,12 @@ import xml.etree.ElementTree as ET
 from iso9660 import RAW_BLOCK, InvalidImage
 
 
+class DiscStatusError(InvalidImage):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class Track:
     number: int
@@ -36,14 +42,28 @@ def xml_status():
 
 
 def current_cd():
+    status = xml_status().findall("statusfordevice")
+    if not status:
+        raise DiscStatusError("NO_DRIVE", "No optical drive found.")
+    if len(status) != 1:
+        raise DiscStatusError("MULTIPLE_DRIVES", "Connect only one optical drive for this preview.")
+    drive = status[0].find("device")
+    state = status[0].find("deviceStatus")
+    media = state.find("mediaInfo")
+    if state.find("mediaIsInTransition") is not None or state.find("mediaIsBusy") is not None:
+        raise DiscStatusError("DEVICE_BUSY", "The optical drive is busy. Try again when it is idle.")
+    if state.find("mediaIsPresent") is None or media is None:
+        raise DiscStatusError("NO_DISC", "Insert a CD-R and try again.")
+    if media.find("mediaType").get("value") != "CD-R":
+        raise DiscStatusError("UNSUPPORTED_MEDIA", "This preview inspects CD-R media.")
+
     disks = plistlib.loads(commands("/usr/sbin/diskutil", "list", "-plist", "external", "physical"))
     cd_disks = [
         item["DeviceIdentifier"] for item in disks["AllDisksAndPartitions"]
         if item.get("Content") == "CD_partition_scheme"
     ]
-    status = xml_status().findall("statusfordevice")
-    if len(cd_disks) != 1 or len(status) != 1:
-        raise InvalidImage("requires exactly one optical drive and one external CD whole disk")
+    if len(cd_disks) != 1:
+        raise InvalidImage("expected one external CD whole disk")
     device = cd_disks[0]
     if not re.fullmatch(r"disk[0-9]+", device):
         raise InvalidImage("unexpected macOS disk identifier")
@@ -51,14 +71,8 @@ def current_cd():
     if not info.get("WholeDisk") or info.get("DeviceBlockSize") != RAW_BLOCK:
         raise InvalidImage("whole CD disk does not report 2352-byte blocks")
 
-    drive = status[0].find("device")
-    state = status[0].find("deviceStatus")
-    media = state.find("mediaInfo")
-    if (state.find("mediaIsPresent") is None or state.find("mediaIsInTransition") is not None
-            or state.find("mediaIsBusy") is not None or media is None):
-        raise InvalidImage("no stable media in the drive")
-    if info.get("OpticalMediaType") != "CD-R" or media.find("mediaType").get("value") != "CD-R":
-        raise InvalidImage("this probe supports CD-R only")
+    if info.get("OpticalMediaType") != "CD-R":
+        raise InvalidImage("disc type differs between macOS device queries")
 
     tracks = []
     for track in media.findall("trackInfoList/trackinfo"):

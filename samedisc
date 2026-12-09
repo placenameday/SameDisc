@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Run the SameDisc CLI from this checkout."""
+
+from pathlib import Path
+import sys
+
+
+root = Path(__file__).resolve().parent
+sys.path[:0] = [str(root / "scripts"), str(root / "fixtures")]
+
+from cli import main
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,48 +9,9 @@ from offline_sessions import (
     reader, reject, verify, write_addon, write_initial,
 )
 from cd_device import Track
-from iso9660 import RAW_BLOCK, SYNC, mode2_form1_payload, record
+from fixture_disc import raw_sector, use_unpadded_directory_lengths
+from iso9660 import mode2_form1_payload
 from session_image import capture_session_metadata, generate_image, read_trees, verify_image
-
-
-def directory_records(block):
-    offset = 0
-    while offset < BLOCK and block[offset]:
-        end = offset + block[offset]
-        _, entry = record(block[offset:end], 0)
-        yield offset, end, entry
-        offset = end
-
-
-def use_unpadded_directory_lengths(image, start, versions):
-    """Write the used directory bytes into descriptors and all directory records."""
-    for descriptor_offset, root, entries in versions:
-        directories = [root, *(entry for entry in entries.values() if entry.directory)]
-        sectors = {}
-        used_lengths = {}
-        for entry in directories:
-            offset = (entry.lba - start) * BLOCK
-            assert entry.blocks == 1
-            found = list(directory_records(image[offset:offset + BLOCK]))
-            sectors[offset] = found
-            used_lengths[entry.lba] = found[-1][1]
-
-        def set_length(offset, length):
-            image[offset + 10:offset + 18] = length.to_bytes(4, "little") + length.to_bytes(4, "big")
-
-        set_length(descriptor_offset + 156, used_lengths[root.lba])
-        for offset, records in sectors.items():
-            for first, _, entry in records:
-                if entry.directory:
-                    set_length(offset + first, used_lengths[entry.lba])
-
-
-def raw_sector(lba, payload, mode):
-    minute, rest = divmod(lba + 150, 75 * 60)
-    second, frame = divmod(rest, 75)
-    address = bytes((value // 10 << 4) | value % 10 for value in (minute, second, frame))
-    subheader = b"\x00\x00\x08\x00" * 2 if mode == 2 else b""
-    return (SYNC + address + bytes([mode]) + subheader + payload).ljust(RAW_BLOCK, b"\0")
 
 
 def test(work, mode):

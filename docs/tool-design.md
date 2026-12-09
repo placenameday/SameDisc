@@ -2,6 +2,8 @@
 
 首版做一个名为 `samedisc` 的轻量 CLI。日常续刻只需要一条主命令。诊断、镜像生成和写后核对也可以分别运行。后续的原生 SwiftUI 单窗口应用复用同一套核心和确认流程。
 
+当前可运行 `./samedisc inspect [--fixture nero|windows]`、`./samedisc plan --fixture nero|windows <路径…>` 和 `./samedisc build --plan <计划>`。`build` 返回已验证的合成镜像路径及 SHA-256。下表保留目标接口，后续再启用实体续刻与回读。
+
 ## 首版范围
 
 - **首个目标介质**是已经写过、仍开放的 ISO9660/Joliet CD-R。兼容 Nero 和 Windows 资源管理器「使用 CD/DVD 播放器」写入的来源盘。按实际轨道格式选择 Mode 1 或 XA Form 1，保留中文名、目录层级和旧文件的数据地址。
