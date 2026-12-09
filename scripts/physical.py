@@ -1,4 +1,4 @@
-"""One authorized write to a verified, dedicated CD-R and independent readback."""
+"""One authorized write to a verified optical disc and independent readback."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -18,12 +18,12 @@ from time import monotonic, sleep
 from append_image import (
     build_append_image, build_initial_image, verify_append_image, verify_initial_files, verify_initial_image,
 )
-from cd_device import DiscStatusError, blank_cd, current_cd
+from cd_device import DiscStatusError, blank_disc, current_disc
 from cli_plan import (
     SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, payload_blocks,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
-from dedicated_cd import ReadbackError, binding, prepare_data_source, prepare_source, verify_written
+from dedicated_cd import ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, verify_written
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 from session_image import APPEND_VOLUME_ID
@@ -40,6 +40,9 @@ PLAN_KINDS = (*FIRST_KINDS, PLAN_KIND, DATA_PLAN_KIND)
 FIRST_VOLUME_ID = "SAMEDISC_A"
 MEDIA_SETTLING = {"BLANK_DISC", "DEVICE_BUSY", "DEVICE_UNAVAILABLE", "NO_DISC", "NO_DRIVE", "UNRECOGNIZED_DISC"}
 READBACK_GRACE_SECONDS = 20
+# A provisional 128 MiB reserve for DVD-R border overhead, pending physical measurements.
+DVD_R_SESSION_RESERVE = 65_536
+DVD_R_FIRST_BORDER_MIN_LBA = 0xFF00
 
 
 def _verify_source(snapshot, *, fixture):
@@ -51,17 +54,17 @@ def _verify_source(snapshot, *, fixture):
         raise DiscStatusError("DISC_READ_FAILED", "The drive could not read the source disc.") from error
     except InvalidImage as error:
         if not fixture:
-            raise CliError("UNVERIFIED_DATA_DISC", "The existing CD-R data could not be safely imported.") from error
-        raise CliError("UNVERIFIED_TEST_DISC", "Use a dedicated open CD-R with the known SameDisc session A fixture.") from error
+            raise CliError("UNVERIFIED_DATA_DISC", "The existing disc data could not be safely imported.") from error
+        raise CliError("UNVERIFIED_TEST_DISC", "Use a dedicated disc with the known SameDisc session A fixture.") from error
 
 
 def _require_same_disc(expected):
     try:
         if expected["session"] == 0:
-            if blank_cd() == expected:
+            if blank_disc() == expected:
                 return None
             raise CliError("DISC_CHANGED", "The blank disc or drive changed after planning.")
-        snapshot = current_cd()
+        snapshot = current_disc()
         if binding(snapshot) == expected:
             return snapshot
     except DiscStatusError:
@@ -75,9 +78,15 @@ def _inputs(files):
     return {target: (Path(file["path"]), file["sha256"]) for target, file in files.items()}
 
 
-def _with_session_overhead(blocks, source, next_lba):
+def _with_session_overhead(blocks, source, next_lba, medium="CD-R"):
     previous_blocks = source.blocks if source is not None else 0
     previous_end = source.start + source.blocks if source is not None else 0
+    if medium == "DVD-R":
+        # Account for 16-sector ECC padding and at least the last measured session gap.
+        padded = (blocks + 15) // 16 * 16
+        if source is None:
+            padded = max(padded, DVD_R_FIRST_BORDER_MIN_LBA)
+        return padded + max(DVD_R_SESSION_RESERVE, next_lba - previous_end)
     overhead = max(SESSION_OVERHEAD, next_lba - previous_end)
     return max(previous_blocks, blocks) + overhead
 
@@ -91,7 +100,7 @@ def _budget(image, blocks, source, disc):
     size = re.search(rb"Blocks needed:\s+(\d+)", result.stdout)
     if size is None or int(size[1]) < blocks:
         raise CliError("SIZE_UNAVAILABLE", "macOS returned no consistent image size.")
-    budget = _with_session_overhead(int(size[1]), source, disc["next_lba"])
+    budget = _with_session_overhead(int(size[1]), source, disc["next_lba"], disc.get("medium", "CD-R"))
     ensure_space(budget, disc["free_blocks"])
     return budget
 
@@ -100,11 +109,14 @@ def _summary(plan_path, plan):
     disc = plan["disc"]
     kind = plan["kind"]
     first = kind in FIRST_KINDS
-    labels = {FIRST_PLAN_KIND: "Blank CD-R for SameDisc session A", PLAN_KIND: "SameDisc session A test fixture",
-              FIRST_DATA_PLAN_KIND: "Blank CD-R", DATA_PLAN_KIND: "Open data CD-R"}
+    labels = {FIRST_PLAN_KIND: "Blank test disc for SameDisc session A", PLAN_KIND: "SameDisc session A test fixture",
+              FIRST_DATA_PLAN_KIND: "Blank data disc", DATA_PLAN_KIND: "Open data disc"}
+    label = labels[kind]
+    if disc["medium"] == "DVD-R":
+        label += " (experimental)"
     return {"status": "ready", "plan_path": str(plan_path), "plan_id": plan["plan_id"],
             "drive": disc["drive"]["model"], "device": disc["device"], "medium": disc["medium"],
-            "disc": labels[kind],
+            "disc": label,
             "source_session": disc["session"],
             "target_session": disc["session"] + 1, "target_lba": disc["next_lba"],
             "free_blocks": disc["free_blocks"], "budget_blocks": plan["budget_blocks"],
@@ -120,15 +132,24 @@ def _application_root():
     return root
 
 
-def prepare_plan(paths, *, snapshot=None, fixture=True):
+def _check_selected_medium(medium, experimental_dvd_r):
+    if medium == "DVD-R" and not experimental_dvd_r:
+        raise CliError("EXPERIMENTAL_DVD_R", "DVD-R writing requires --experimental-dvd-r and a dedicated test disc.")
+    if experimental_dvd_r and medium != "DVD-R":
+        raise CliError("UNSUPPORTED_MEDIA", "The experimental DVD-R option requires a single-layer DVD-R.")
+
+
+def prepare_plan(paths, *, snapshot=None, fixture=True, experimental_dvd_r=False):
     if snapshot is None:
-        snapshot = current_cd()
+        snapshot = current_disc()
+    medium = snapshot[0]["medium"]
+    _check_selected_medium(medium, experimental_dvd_r)
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
     files, directories = input_manifest(inputs, previous)
-    ensure_space(_with_session_overhead(payload_blocks(files), source, disc["next_lba"]), disc["free_blocks"])
-    workspace = Path(mkdtemp(dir=_application_root(), prefix="cd-r-"))
+    ensure_space(_with_session_overhead(payload_blocks(files), source, disc["next_lba"], medium), disc["free_blocks"])
+    workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
         blocks, digest = build_append_image(image, metadata, source, disc["next_lba"], previous, ranges,
@@ -139,6 +160,9 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
                 "kind": PLAN_KIND if fixture else DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
+        if experimental_dvd_r:
+            plan["experimental_dvd_r"] = True
+            plan["source_metadata_sha256"] = metadata_digest(metadata)
         plan["plan_id"] = plan_digest(plan)
         plan_path = workspace / "ready.json"
         write_plan(plan_path, plan, durable=True)
@@ -148,13 +172,15 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
         raise
 
 
-def prepare_first_plan(paths=None):
-    disc = blank_cd()
+def prepare_first_plan(paths=None, *, experimental_dvd_r=False):
+    disc = blank_disc()
+    medium = disc["medium"]
+    _check_selected_medium(medium, experimental_dvd_r)
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
     files, directories = ({}, []) if paths is None else input_manifest(inputs, {})
     if paths is not None:
-        ensure_space(_with_session_overhead(payload_blocks(files), None, 0), disc["free_blocks"])
-    workspace = Path(mkdtemp(dir=_application_root(), prefix="cd-r-"))
+        ensure_space(_with_session_overhead(payload_blocks(files), None, 0, medium), disc["free_blocks"])
+    workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
         if paths is None:
@@ -171,6 +197,8 @@ def prepare_first_plan(paths=None):
                 "kind": FIRST_PLAN_KIND if paths is None else FIRST_DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories, "budget_blocks": budget,
                 "image_blocks": blocks, "image_sha256": digest}
+        if experimental_dvd_r:
+            plan["experimental_dvd_r"] = True
         plan["plan_id"] = plan_digest(plan)
         path = workspace / "ready.json"
         write_plan(path, plan, durable=True)
@@ -180,15 +208,17 @@ def prepare_first_plan(paths=None):
         raise
 
 
-def burn_selected(paths, confirm):
+def burn_selected(paths, confirm, *, experimental_dvd_r=False):
     try:
-        snapshot = current_cd()
+        snapshot = current_disc()
     except DiscStatusError as error:
         if error.reason != "BLANK_DISC":
             raise
-        prepared = prepare_first_plan(paths)
+        if error.medium:
+            _check_selected_medium(error.medium, experimental_dvd_r)
+        prepared = prepare_first_plan(paths, experimental_dvd_r=experimental_dvd_r)
     else:
-        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False)
+        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False, experimental_dvd_r=experimental_dvd_r)
 
     path = Path(prepared["plan_path"])
     result = append_once(path, confirm)
@@ -203,6 +233,10 @@ def burn_selected(paths, confirm):
     return result
 
 
+def _is_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
 def _load_ready(path):
     plan = read_private_json(path)
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
@@ -211,28 +245,39 @@ def _load_ready(path):
             or not isinstance(plan.get("directories"), list) or not isinstance(plan.get("inputs"), list)
             or any(not isinstance(item, str) or "\0" in item or not os.path.isabs(item)
                                          for item in plan["inputs"])
-            or not isinstance(plan.get("image_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", plan["image_sha256"])
+            or not _is_sha256(plan.get("image_sha256"))
             or any(type(plan.get(key)) is not int or plan[key] <= 0 for key in ("image_blocks", "budget_blocks"))):
-        raise CliError("INVALID_PLAN", "Use a verified plan for a dedicated CD-R.")
+        raise CliError("INVALID_PLAN", "Use a verified optical disc write plan.")
     if plan.get("plan_id") != plan_digest(plan):
         raise CliError("PLAN_CHANGED", "The approved plan contents changed.")
     disc = plan["disc"]
-    if (disc.get("medium") != "CD-R" or type(disc.get("session")) is not int
+    medium = disc.get("medium")
+    dvd_r = medium == "DVD-R"
+    if (medium not in ("CD-R", "DVD-R") or plan.get("experimental_dvd_r", False) is not dvd_r
+            or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
             or not isinstance(disc.get("drive"), dict) or not isinstance(disc["drive"].get("model"), str)
             or type(disc.get("free_blocks")) is not int or disc["free_blocks"] <= 0
             or type(disc.get("next_lba")) is not int):
-        raise CliError("INVALID_PLAN", "The plan does not contain a valid dedicated CD-R snapshot.")
+        raise CliError("INVALID_PLAN", "The plan does not contain a valid optical disc snapshot.")
+    if dvd_r and not _is_sha256(disc.get("insertion_sha256")):
+        raise CliError("INVALID_PLAN", "The DVD-R plan has no verified insertion binding.")
     if plan["kind"] in FIRST_KINDS:
         insertion = disc.get("insertion_sha256")
-        if (disc["session"] != 0 or disc["next_lba"] != 0 or not isinstance(insertion, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", insertion)):
-            raise CliError("INVALID_PLAN", "The plan does not match a blank test CD-R.")
+        if disc["session"] != 0 or disc["next_lba"] != 0 or not _is_sha256(insertion):
+            raise CliError("INVALID_PLAN", "The plan does not match a blank test disc.")
         if plan["kind"] == FIRST_PLAN_KIND and (plan["inputs"] or plan["files"] or plan["directories"]):
             raise CliError("INVALID_PLAN", "The built-in session plan must use its original test files.")
     elif (disc["session"] < 1 or (plan["kind"] == PLAN_KIND and disc["session"] != 1) or disc["next_lba"] <= 0
-          or not isinstance(disc.get("tracks"), list) or not isinstance(disc.get("identity_sha256"), str)):
-        raise CliError("INVALID_PLAN", "The plan does not match a recorded test CD-R.")
+          or not isinstance(disc.get("tracks"), list)
+          or (not _is_sha256(disc.get("identity_sha256")) and not (dvd_r and disc.get("identity_sha256") is None))):
+        raise CliError("INVALID_PLAN", "The plan does not match a recorded disc.")
+    source_digest = plan.get("source_metadata_sha256")
+    if dvd_r and plan["kind"] not in FIRST_KINDS:
+        if not _is_sha256(source_digest):
+            raise CliError("INVALID_PLAN", "The DVD-R plan has no verified source directory digest.")
+    elif source_digest is not None:
+        raise CliError("INVALID_PLAN", "This plan cannot specify a DVD-R source directory digest.")
     if plan["kind"] != FIRST_PLAN_KIND and (not plan["inputs"] or not (plan["files"] or plan["directories"])):
         raise CliError("INVALID_PLAN", "The plan contains no selected files or directories.")
     return plan
@@ -249,7 +294,9 @@ def _check_ready(plan_path, plan):
         raise CliError("IMAGE_MISMATCH", "The approved image changed after verification.")
     source, previous, ranges = None, {}, []
     if plan["kind"] not in FIRST_KINDS:
-        source, _, previous, ranges = _verify_source(snapshot, fixture=plan["kind"] == PLAN_KIND)
+        source, metadata, previous, ranges = _verify_source(snapshot, fixture=plan["kind"] == PLAN_KIND)
+        if disc["medium"] == "DVD-R" and metadata_digest(metadata) != plan["source_metadata_sha256"]:
+            raise CliError("DISC_CHANGED", "The source DVD-R directory changed after planning.")
     if plan["kind"] == FIRST_PLAN_KIND:
         verified = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
     else:
@@ -310,12 +357,13 @@ def _ignore_terminal_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
-def _burn_image(image, lock_fd):
+def _burn_image(image, lock_fd, *, mount=False):
     print("Writing the approved disc session. Wait for readback before ejecting the disc.", file=sys.stderr, flush=True)
     # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
     with _ignore_terminal_interrupts():
+        completion = ["-mount"] if mount else []
         return subprocess.run(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
-                               "-noerase", "-verify", str(image)], capture_output=True, stdin=subprocess.DEVNULL,
+                               "-noerase", "-verify", *completion, str(image)], capture_output=True, stdin=subprocess.DEVNULL,
                               start_new_session=True, pass_fds=(lock_fd,))
 
 
@@ -384,7 +432,8 @@ def _attempt_write(image, plan_path, plan, lock_fd):
         _record_outcome(plan, burn_started=False, reason=reason)
         return {"status": "not_written", "reason": reason, "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
     try:
-        native_exit = _burn_image(image, lock_fd).returncode
+        options = {"mount": True} if plan["disc"]["medium"] == "DVD-R" else {}
+        native_exit = _burn_image(image, lock_fd, **options).returncode
     except (OSError, subprocess.SubprocessError):
         native_exit = None
     reason = "WRITE_RESULT_UNAVAILABLE" if native_exit is None else "NATIVE_WRITE_FAILED" if native_exit else None
@@ -398,7 +447,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
                "write_reason": write_reason}
     try:
-        snapshot = current_cd()
+        snapshot = current_disc()
     except DiscStatusError as error:
         status = ("write_unknown" if not write_reported else
                   "awaiting_readback" if error.reason in MEDIA_SETTLING else "verify_failed")
@@ -409,7 +458,8 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
-                                 check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND))
+                                 check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
+                                 source_metadata_sha256=plan.get("source_metadata_sha256"))
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else

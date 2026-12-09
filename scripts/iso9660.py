@@ -45,6 +45,14 @@ def mode2_form1_payload(sector, lba):
 CD_DATA_PAYLOAD = {1: mode1_payload, 2: mode2_form1_payload}
 
 
+def data_sector_reader(read_sector, mode, block_bytes):
+    if block_bytes == BLOCK and mode == 1:
+        return read_sector
+    if block_bytes == RAW_BLOCK and mode in CD_DATA_PAYLOAD:
+        return lambda lba: CD_DATA_PAYLOAD[mode](read_sector(lba), lba)
+    raise UnsupportedFilesystem("unsupported data track mode or device sector size")
+
+
 def both(data, width):
     little = int.from_bytes(data[:width], "little")
     big = int.from_bytes(data[width:2 * width], "big")

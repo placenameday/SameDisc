@@ -1,4 +1,4 @@
-"""Build and verify a local CD-R append image from inspected session metadata."""
+"""Build and verify a local append image from inspected session metadata."""
 
 from collections import Counter
 from functools import lru_cache
@@ -9,7 +9,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from iso9660 import (
-    BLOCK, CD_DATA_PAYLOAD, InvalidImage, UnsupportedFilesystem, descriptors, hash_entry, tree, verify_path_tables,
+    BLOCK, RAW_BLOCK, CD_DATA_PAYLOAD, InvalidImage, UnsupportedFilesystem, data_sector_reader,
+    descriptors, hash_entry, tree, verify_path_tables,
 )
 from joliet_names import check_name, validate_names
 
@@ -41,15 +42,17 @@ def payload_extents(entries):
                    for entry in entries.values() if not entry.directory)
 
 
-def capture_session_metadata(tracks, read_raw, *, source_session, expected_files, added_name):
+def capture_session_metadata(tracks, read_raw, *, source_session, expected_files, added_name, block_bytes=RAW_BLOCK):
     recorded = [track for track in tracks if not track.blank and not track.damaged]
+    modes = {1} if block_bytes == BLOCK else CD_DATA_PAYLOAD
     candidates = [track for track in recorded if track.session == source_session]
-    if len(candidates) != 1 or candidates[0].mode not in CD_DATA_PAYLOAD:
-        raise InvalidImage("the source must have one recorded Mode 1 or Mode 2 data track")
+    if len(candidates) != 1 or candidates[0].mode not in modes:
+        raise InvalidImage("the source must have one supported recorded data track")
     source, = candidates
+    read_payload = data_sector_reader(read_raw, source.mode, block_bytes)
     source_range = [(source.start, source.start + source.blocks)]
     old_ranges = sorted((track.start, track.start + track.blocks) for track in recorded
-                        if track.session <= source_session and track.mode in CD_DATA_PAYLOAD)
+                        if track.session <= source_session and track.mode in modes)
     metadata = {}
 
     def validate(lba, count):
@@ -58,9 +61,18 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
     def read(lba):
         validate_range(lba, 1, source_range)
         if lba not in metadata:
-            metadata[lba] = CD_DATA_PAYLOAD[source.mode](read_raw(lba), lba)
+            metadata[lba] = read_payload(lba)
         return metadata[lba]
 
+    if block_bytes == BLOCK:
+        # A UDF bridge puts its extended recognition area alongside the ISO descriptors.
+        limit = min(source.start + 49, source.start + source.blocks)
+        for lba in range(source.start + 16, limit):
+            block = read_payload(lba)
+            if block[1:6] in (b"BEA01", b"NSR02", b"NSR03", b"TEA01") and block[6] == 1:
+                raise UnsupportedFilesystem("UDF and UDF bridge discs are outside the DVD-R append format")
+            if block[1:7] != b"CD001\x01":
+                break
     _, iso, joliet = read_trees(read, validate, source.start, allow_unpadded_directories=source.mode == 2)
     validate_names(joliet)
     if payload_extents(iso) != payload_extents(joliet):

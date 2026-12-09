@@ -3,22 +3,23 @@
 import os
 import stat
 
-from cd_device import DiscStatusError, current_cd, read_raw_sector, write_blocker
+from cd_device import DiscStatusError, current_disc, read_sector, write_blocker
 from cli_plan import MODE_NAMES
-from iso9660 import InvalidImage, UnsupportedFilesystem
+from dedicated_cd import binding
+from iso9660 import BLOCK, InvalidImage, UnsupportedFilesystem
 from joliet_names import JolietNameError
 from session_image import capture_session_metadata
 
 
-def _probe_session(tracks, source, fd):
+def _probe_session(tracks, source, fd, block_bytes):
     if source.damaged:
         return {"reason": "DAMAGED_TRACK", "message": "The drive reports this session's track as damaged."}
-    if source.mode not in MODE_NAMES:
+    if source.mode not in MODE_NAMES or (block_bytes == BLOCK and source.mode != 1):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses an unsupported track format."}
     try:
         _, entries, _ = capture_session_metadata(
-            tracks, lambda lba: read_raw_sector(fd, lba), source_session=source.session,
-            expected_files=None, added_name=None,
+            tracks, lambda lba: read_sector(fd, lba, block_bytes), source_session=source.session,
+            expected_files=None, added_name=None, block_bytes=block_bytes,
         )
     except OSError:
         return {"reason": "DISC_READ_FAILED", "message": "The drive could not read this session's directory sectors."}
@@ -27,11 +28,12 @@ def _probe_session(tracks, source, fd):
     except InvalidImage:
         return {"reason": "DIRECTORY_UNVERIFIED", "message": "The ISO9660/Joliet directory could not be verified."}
     return {"reason": None, "files": sum(not entry.directory for entry in entries.values()),
-            "source_format": MODE_NAMES[source.mode], "filesystems": ["ISO9660", "Joliet"]}
+            "source_format": "DVD 2048-byte sectors" if block_bytes == BLOCK else MODE_NAMES[source.mode],
+            "filesystems": ["ISO9660", "Joliet"]}
 
 
 def inspect_disc(*, history=False):
-    snapshot = current_cd()
+    snapshot = current_disc()
     media, tracks, _ = snapshot
     recorded = sorted({track.session: track for track in tracks if not track.blank}.values(),
                       key=lambda track: track.session)
@@ -47,17 +49,27 @@ def inspect_disc(*, history=False):
         with os.fdopen(os.open(device, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
             fd = handle.fileno()
             if not stat.S_ISCHR(os.fstat(fd).st_mode):
-                raise DiscStatusError("DEVICE_UNAVAILABLE", "Expected a raw CD-R device.")
-            probes = [{"session": source.session, **_probe_session(tracks, source, fd)} for source in selected]
+                raise DiscStatusError("DEVICE_UNAVAILABLE", "Expected a raw optical device.")
+            if current_disc() != snapshot:
+                raise DiscStatusError("DISC_CHANGED", "The disc changed before inspection.")
+            probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"])}
+                      for source in selected]
     except OSError:
         raise DiscStatusError("DISC_READ_FAILED", "The drive could not open the disc for reading.") from None
-    if current_cd() != snapshot:
+    if current_disc() != snapshot:
         raise DiscStatusError("DISC_CHANGED", "The disc changed during inspection.")
 
     report.update(probes[-1])
     blocker = write_blocker(media, tracks)
     if blocker and (report["reason"] is None or blocker.reason == "DAMAGED_TRACK"):
         report.update(reason=blocker.reason, message=str(blocker))
+    if media["medium"] == "DVD-R" and report["reason"] is None:
+        try:
+            binding(snapshot)
+        except DiscStatusError as error:
+            report.update(reason=error.reason, message=str(error))
+        except InvalidImage:
+            report.update(reason="UNSUPPORTED_FORMAT", message="The DVD-R track layout cannot be safely appended.")
     report["appendable"] = report["reason"] is None
     if history:
         report["history"] = probes

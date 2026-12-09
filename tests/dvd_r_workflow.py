@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Use sparse files and mocked macOS commands to exercise the DVD-R workflow."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from offline_sessions import BLOCK, append_image, read_image, verify
+from preview_boundaries import DRUTIL, INFO, LABEL, PRESENT, device_xml
+import cd_device
+import cli
+import physical
+from sessions import SESSIONS, make_source
+
+
+IOREG = ("/usr/sbin/ioreg", "-a", "-r", "-c", "IODVDMedia", "-d", "1")
+BOOT = ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+RAW_DEVICE = "/dev/rdisk4"
+WRITER = ["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable", "-noerase", "-verify", "-mount"]
+
+
+class FileDVD:
+    def __init__(self, work):
+        self.disc = work / "disc.img"
+        self.disc.touch()
+        self.ranges = []
+        # Deliberately place the appendix beyond a CD's address range.
+        self.addresses = [0, 450_048, 516_096, 582_144]
+        self.insertion = 703_251_047
+        self.medium = "DVD-R"
+        self.block_size = BLOCK
+        self.closed = self.damaged = self.short_read = False
+        self.free_override = None
+        self.raw_reads = 0
+        self.write_hashes = []
+        self.real_run = subprocess.run
+        self.real_open = os.open
+
+    @property
+    def free_blocks(self):
+        if self.free_override is not None:
+            return self.free_override
+        return cd_device.DVD_R_CAPACITY - self.addresses[len(self.ranges)]
+
+    def status(self):
+        tracks = []
+        for index, (start, end) in enumerate(self.ranges, 1):
+            damage = "<damaged/>" if self.damaged and index == len(self.ranges) else ""
+            tracks.append(f'<trackinfo><trackNumber value="{index}"/><sessionNumber value="{index}"/>'
+                          f'<startAddress blockAddress="{start}"/><size blockCount="{end - start}"/>'
+                          f'{damage}</trackinfo>')
+        if not self.closed:
+            index = len(self.ranges) + 1
+            next_lba = self.addresses[index - 1]
+            tracks.append(f'<trackinfo><trackNumber value="{index}"/><sessionNumber value="{index}"/>'
+                          f'<startAddress blockAddress="{next_lba}"/><size blockCount="{self.free_blocks}"/>'
+                          f'<blank/><nextWritableAddress blockAddress="{next_lba}"/>'
+                          f'<freeSpace blockCount="{self.free_blocks}"/></trackinfo>')
+        state = "" if self.closed else f'<appendable/><freeSpace blockCount="{self.free_blocks}"/>'
+        if not self.ranges:
+            state += "<blank/>"
+        return device_xml(f'{PRESENT}<mediaInfo><mediaType value="{self.medium}"/>{state}'
+                          f'<trackInfoList>{"".join(tracks)}</trackInfoList></mediaInfo>').replace(
+                              b"</device>", b'<interconnect name="USB"/></device>')
+
+    def open(self, path, flags, *args, **kwargs):
+        if path == RAW_DEVICE:
+            assert flags == os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            self.raw_reads += 1
+            path = os.devnull if self.short_read else self.disc
+        return self.real_open(path, flags, *args, **kwargs)
+
+    def run(self, args, **kwargs):
+        if args[0] == "xorriso":
+            assert all(not str(arg).startswith(("/dev/", "stdio:/dev/")) for arg in args)
+            return self.real_run(args, **kwargs)
+        if args == DRUTIL:
+            data = self.status()
+        elif args == IOREG:
+            data = plistlib.dumps([{"Whole": True, "BSD Name": "disk4", "Size": cd_device.DVD_R_CAPACITY * BLOCK,
+                                    "Preferred Block Size": BLOCK, "IORegistryEntryID": self.insertion}])
+        elif args == INFO:
+            data = plistlib.dumps({"WholeDisk": True, "Internal": False, "OpticalMediaType": self.medium,
+                                   "DeviceBlockSize": self.block_size, "VolumeName": LABEL})
+        elif args == BOOT:
+            data = b"12345678-1234-1234-1234-123456789abc\n"
+        elif args[:3] == ["/usr/bin/drutil", "size", "-nodrive"]:
+            data = f"Blocks needed: {Path(args[3]).stat().st_size // BLOCK}\n".encode()
+        elif args == ["/usr/sbin/diskutil", "unmountDisk", "/dev/disk4"]:
+            assert self.ranges, "must not unmount a blank disc"
+            data = b""
+        else:
+            assert args[:-1] == WRITER, args
+            assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["start_new_session"]
+            image = Path(args[-1])
+            self.write_hashes.append(physical.file_state(image)[1])
+            self.ranges = append_image(self.disc, image, self.addresses[len(self.ranges)], self.ranges)
+            # Exercise readback after macOS replaces the IOMedia registration on remount.
+            self.insertion += 1
+            data = b""
+        return subprocess.CompletedProcess(args, 0, data, b"")
+
+
+def run_cli(*args, status_code=0, reason=None):
+    with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+        status = cli.main([*map(str, args), "--json"])
+    report = json.loads(stdout.getvalue())
+    assert status == status_code and report["reason"] == reason, report
+    assert all(secret not in stdout.getvalue() + stderr.getvalue() for secret in (LABEL, "703251047", "新增 B.txt"))
+    return report
+
+
+def check_workflow(work):
+    drive = FileDVD(work)
+    second = work / "B"
+    make_source(second, SESSIONS[1])
+    third = work / "第三區段.txt"
+    third.write_bytes(b"third session\n")
+    large = work / "large.bin"
+    with large.open("wb") as handle:
+        handle.truncate(1 << 32)
+    approve = mock.Mock(return_value=True)
+    with (mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("os.open", side_effect=drive.open),
+          mock.patch("stat.S_ISCHR", return_value=True),
+          mock.patch("subprocess.run", side_effect=drive.run),
+          mock.patch("subprocess.check_output", return_value=b"1 vendor Test Optical RR02 USB Unsupported\n"),
+          mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
+          mock.patch("cli.confirm_write", approve)):
+        assert run_cli("inspect", status_code=1, reason="BLANK_DISC")["medium"] == "DVD-R"
+        run_cli("plan", "--blank-test-disc", status_code=1, reason="EXPERIMENTAL_DVD_R")
+        run_cli("plan", "--fixture", "nero", "--experimental-dvd-r", third, status_code=2, reason="USAGE")
+        run_cli(third, status_code=1, reason="EXPERIMENTAL_DVD_R")
+        drive.medium = "CD-R"
+        run_cli("--experimental-dvd-r", third, status_code=1, reason="UNSUPPORTED_MEDIA")
+        drive.medium = "DVD-R"
+        drive.free_override = cd_device.DVD_R_CAPACITY * 2
+        run_cli("plan", "--blank-test-disc", "--experimental-dvd-r", status_code=1, reason="UNSUPPORTED_MEDIA")
+        drive.free_override = None
+        run_cli("--experimental-dvd-r", large, status_code=1, reason="FILE_TOO_LARGE")
+        assert not drive.raw_reads and not drive.write_hashes
+
+        first_plan = run_cli("plan", "--blank-test-disc", "--experimental-dvd-r")
+        first_path = Path(first_plan["plan_path"])
+        assert first_plan["target_lba"] == 0 and first_plan["keep_open"] and first_plan["new_files"] == 4
+        assert first_plan["budget_blocks"] == 0xFF00 + 65_536
+        assert first_plan["medium"] == "DVD-R" and "experimental" in first_plan["disc"]
+        approve.return_value = False
+        assert run_cli("append", "--plan", first_path)["status"] == "cancelled"
+        assert not drive.write_hashes
+        approve.return_value = True
+        result = run_cli("append", "--plan", first_path)
+        assert result["status"] == "verified" and result["session"] == 1
+        assert result["image_sha256"] == first_plan["image_sha256"] == drive.write_hashes[0]
+        first_files, dirs = read_image(drive.disc, 0, drive.ranges)
+        verify(first_files, dirs, SESSIONS[0], {}, drive.ranges[-1])
+
+        drive.closed = True
+        assert not run_cli("inspect", reason="DISC_CLOSED")["appendable"]
+        drive.closed = False
+        drive.damaged = True
+        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="DAMAGED_TRACK")
+        drive.damaged = False
+        drive.free_override = 0
+        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="DISC_FULL")
+        drive.free_override = 1000
+        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="INSUFFICIENT_SPACE")
+        drive.free_override = None
+        drive.block_size = 2352
+        run_cli("inspect", status_code=1, reason="UNRECOGNIZED_DISC")
+        drive.block_size = BLOCK
+        drive.short_read = True
+        run_cli("inspect", reason="DISC_READ_FAILED")
+        drive.short_read = False
+
+        # Add a synthetic UDF bridge signature immediately after the ISO descriptor set.
+        with drive.disc.open("r+b") as image:
+            for lba in range(16, 48):
+                image.seek(lba * BLOCK)
+                if image.read(1) == b"\xff":
+                    break
+            else:
+                raise AssertionError("missing ISO descriptor terminator")
+            bridge = (lba + 1) * BLOCK
+            image.seek(bridge)
+            original = image.read(7)
+            image.seek(bridge)
+            image.write(b"\x00BEA01\x01")
+        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="UNSUPPORTED_FORMAT")
+        with drive.disc.open("r+b") as image:
+            image.seek(bridge)
+            image.write(original)
+        assert len(drive.write_hashes) == 1
+
+        plan = run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir())
+        path = Path(plan["plan_path"])
+        assert plan["target_lba"] == drive.addresses[1] and plan["target_session"] == 2
+
+        def replace_disc(_):
+            drive.insertion += 1
+            return True
+
+        approve.side_effect = replace_disc
+        run_cli("append", "--plan", path, status_code=1, reason="DISC_CHANGED")
+        drive.insertion -= 1
+        approve.side_effect = None
+        assert len(drive.write_hashes) == 1
+        result = run_cli("append", "--plan", path)
+        assert result["status"] == "verified" and result["files"] == 6
+        assert result["image_sha256"] == plan["image_sha256"] == drive.write_hashes[1]
+        run_cli("append", "--plan", path, status_code=1, reason="ATTEMPT_EXISTS")
+        assert run_cli("verify", "--plan", path)["status"] == "verified"
+
+        # Both an altered previous directory and altered new image bytes are readback failures.
+        for offset in (16 * BLOCK + 40, drive.addresses[1] * BLOCK):
+            with drive.disc.open("r+b") as image:
+                image.seek(offset)
+                old_byte = image.read(1)
+                image.seek(offset)
+                image.write(bytes([old_byte[0] ^ 1]))
+            run_cli("verify", "--plan", path, status_code=1, reason="READBACK_MISMATCH")
+            with drive.disc.open("r+b") as image:
+                image.seek(offset)
+                image.write(old_byte)
+        second_files, dirs = read_image(drive.disc, drive.addresses[1], drive.ranges)
+        expected = {**SESSIONS[0], **SESSIONS[1]}
+        verify(second_files, dirs, expected, first_files, drive.ranges[-1])
+
+        result = run_cli("--experimental-dvd-r", third)
+        assert result["status"] == "verified" and result["session"] == 3
+        files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
+        verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])
+        report = run_cli("inspect", "--history")
+        assert report["appendable"] and report["next_writable_lba"] == drive.addresses[3]
+        assert [row["files"] for row in report["history"]] == [4, 6, 7]
+        assert len(drive.write_hashes) == 3
+
+        drive.medium = "DVD-R DL"
+        run_cli("inspect", status_code=1, reason="UNSUPPORTED_MEDIA")
+        drive.medium = "DVD-ROM"
+        run_cli("inspect", status_code=1, reason="READ_ONLY_MEDIA")
+    print("PASS DVD-R first write and two appends, exact image hashes, Chinese paths, file hashes and old extents")
+    print("PASS DVD-R opt-in, per-plan confirmation, insertion changes, UDF bridge, capacity, short read and media gates")
+    for index, ((start, end), digest) in enumerate(zip(drive.ranges, drive.write_hashes), 1):
+        print(f"Simulated session {index}, start LBA {start}, {end - start} image blocks, SHA-256 {digest}")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="samedisc-dvd-r-") as directory:
+        check_workflow(Path(directory))

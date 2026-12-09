@@ -21,6 +21,16 @@
 
 `inspect` 只读检查当前光盘。`--history` 会逐段核对已录目录。需要供脚本读取时，可用 `--json` 获取版本号、操作状态及原因码。
 
+## 单层 DVD-R 实验支持
+
+开发版可以只读检查单层 DVD-R。刻录使用相同的文件路径入口，前面加 `--experimental-dvd-r`。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
+
+分步测试时，可以先只准备第 1 段计划。
+
+```sh
+./samedisc plan --blank-test-disc --experimental-dvd-r
+```
+
 ## 专用 CD-R 验收
 
 在 Mac 上准备空白专用 CD-R 时，用 `./samedisc plan --blank-test-disc` 查看内置 A 数据的首刻计划。SameDisc 会自动生成并校验写入数据。核对计划后，用 `append --plan` 确认并写入，再读回核对文件和可追加状态。
@@ -35,7 +45,7 @@
 
 写入期间请等工具返回再弹出光盘。SameDisc 会保护已开始的写入免受终端 Ctrl-C 中断。若另一终端正在写盘，`verify` 会先报告写入进行中。已验证读回后会清理临时镜像，保留私有计划供再次核对。结果仍不确定时保留镜像。
 
-专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。当前物理入口接受空白专用 CD-R 的 A 首刻计划，以及符合项目夹具的开放 CD-R 续刻计划。两种计划均需要一台 USB 光驱。DVD-R 另行验收。
+专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。通常用空白专用 CD-R 的 A 首刻计划或符合项目夹具的开放 CD-R 续刻计划。两种计划均需要一台 USB 光驱。
 
 ## 光盘异常时怎么做
 
@@ -71,10 +81,11 @@ python3 tests/windows_mastered_import.py
 python3 tests/cli_preview.py
 python3 tests/preview_boundaries.py
 python3 tests/dedicated_workflow.py
+python3 tests/dvd_r_workflow.py
 python3 tests/macos_visibility.py
 ```
 
-这些测试覆盖 Mode 1、XA Form 1、中文名、混合区段、计划校验和设备状态脱敏。`preview_boundaries.py` 覆盖盘满、封盘、坏段和扇区短读。`dedicated_workflow.py` 用文件模拟写入、超时及弹出后读回。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
+这些测试覆盖 CD Mode 1、XA Form 1、DVD 2048 字节扇区、中文名、混合区段、计划校验、盘满和短读。CD-R 和 DVD-R 的物理写入流程都可以用文件模拟。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
 
 提交问题时请提供可复现的合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
 

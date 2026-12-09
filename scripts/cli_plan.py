@@ -18,6 +18,7 @@ SCHEMA_VERSION = 1
 SESSION_OVERHEAD = 12008
 DIRECTORY_ESTIMATE = 512
 MODE_NAMES = {1: "Mode 1", 2: "Mode 2 XA Form 1"}
+MAX_ISO_FILE_BYTES = (1 << 32) - 1
 
 
 class CliError(ValueError):
@@ -27,13 +28,15 @@ class CliError(ValueError):
         self.details = details if details is not None else {}
 
 
-def file_state(path, *, private=False):
+def file_state(path, *, private=False, max_bytes=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise CliError("INVALID_INPUT", "Expected a regular local file.")
         if private and (before.st_uid != os.getuid() or before.st_mode & 0o077):
             raise CliError("INVALID_PLAN", "The plan and synthetic image must be private to their owner.")
+        if max_bytes is not None and before.st_size > max_bytes:
+            raise CliError("FILE_TOO_LARGE", "One input file exceeds the supported ISO9660/Joliet file size (4 GiB minus one byte).")
         digest = file_digest(handle, "sha256").hexdigest()
         after = os.fstat(handle.fileno())
         if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
@@ -65,7 +68,7 @@ def input_manifest(paths, original):
             for child in sorted(source.iterdir()):
                 visit(child, f"{target}/{child.name}")
         else:
-            size, digest = file_state(source)
+            size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
             files[target] = {"path": str(source), "bytes": size, "sha256": digest}
 
     for value in paths:

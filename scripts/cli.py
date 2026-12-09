@@ -28,22 +28,23 @@ HINTS = {
     "DEVICE_BUSY": "Wait for the drive to become idle before checking the disc again.",
     "DEVICE_UNAVAILABLE": "Check the optical drive's USB connection and run inspect again.",
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
-    "BLANK_DISC": "Use plan --blank-test-disc to prepare the built-in first session on a dedicated blank CD-R.",
+    "BLANK_DISC": "Use plan --blank-test-disc to prepare the built-in first session on a dedicated blank disc.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
     "INSUFFICIENT_SPACE": "Select fewer new files and create a new plan, or use a fresh disc.",
+    "FILE_TOO_LARGE": "Select a smaller file or split it into parts under 4 GiB before adding it to a disc.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
-    "READ_ONLY_MEDIA": "Use a writable CD-R for new files. Open the current disc in Finder if it mounts.",
+    "READ_ONLY_MEDIA": "Use a writable CD-R or DVD-R for new files. Open the current disc in Finder if it mounts.",
     "DAMAGED_TRACK": "Run inspect --history to check earlier directories. Copy readable files in Finder if the disc mounts.",
     "DISC_ID_UNAVAILABLE": "Check the optical drive connection and run inspect again.",
     "DIRECTORY_UNVERIFIED": "Run inspect --history to check whether an earlier directory can be read.",
     "DISC_READ_FAILED": "Check the drive connection. Run inspect --history to check for readable earlier directories.",
-    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data CD-R within the supported format.",
+    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc within the supported format.",
     "DISC_CHANGED": "Return the original disc for readback, or inspect the current disc and create a new plan before writing.",
     "INPUT_CHANGED": "Create a new plan with the current files.",
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
-    "UNVERIFIED_TEST_DISC": "Use the dedicated test CD-R containing the built-in session A files.",
+    "UNVERIFIED_TEST_DISC": "Use the dedicated test disc containing the built-in session A files.",
     "UNVERIFIED_DATA_DISC": "Use inspect --history to check the disc before creating another write plan.",
 }
 
@@ -55,21 +56,23 @@ class Parser(argparse.ArgumentParser):
 
 def arguments():
     parser = Parser(prog="samedisc", usage="%(prog)s PATH ... | %(prog)s COMMAND ...",
-                    description="Write files to a CD-R after confirmation and keep it open for another session.")
+                    description="Write files after confirmation and keep the disc open for another session.")
     parser.add_argument("--version", action="version", version=f"SameDisc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     burn = subparsers.add_parser("burn", help="Write the selected files (the default when given paths)")
     burn.add_argument("paths", nargs="+", metavar="PATH")
-    inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R or a synthetic source")
+    inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R, DVD-R, or synthetic source")
     inspect_modes = inspect.add_mutually_exclusive_group()
     inspect_modes.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
     inspect_modes.add_argument("--history", action="store_true", help="Check directories in earlier recorded sessions")
-    plan = subparsers.add_parser("plan", help="Prepare a session for a synthetic source or a dedicated CD-R")
+    plan = subparsers.add_parser("plan", help="Prepare a session for a synthetic source or a dedicated disc")
     sources = plan.add_mutually_exclusive_group(required=True)
     sources.add_argument("--fixture", choices=FIXTURES, help="Select a synthetic disc layout")
-    sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A CD-R")
-    sources.add_argument("--blank-test-disc", action="store_true", help="Prepare session A for a blank test CD-R")
+    sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A disc")
+    sources.add_argument("--blank-test-disc", action="store_true", help="Prepare session A for a blank test disc")
     plan.add_argument("paths", nargs="*", metavar="PATH")
+    for command in (burn, plan):
+        command.add_argument("--experimental-dvd-r", action="store_true", help="Use a dedicated single-layer DVD-R test disc")
     build = subparsers.add_parser("build", help="Generate and verify the planned offline append image")
     build.add_argument("--plan", type=Path, required=True)
     append = subparsers.add_parser("append", help="Confirm and attempt one physical write to a dedicated test disc")
@@ -195,20 +198,22 @@ def main(argv=None):
         if args.command == "burn":
             from physical import burn_selected
             require_confirmation_terminal()
-            result = burn_selected(args.paths, confirm_write)
+            result = burn_selected(args.paths, confirm_write, experimental_dvd_r=args.experimental_dvd_r)
         elif args.command == "inspect":
             result = inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
         elif args.command == "plan":
+            if args.fixture and args.experimental_dvd_r:
+                raise CliError("USAGE", "Use --experimental-dvd-r with a dedicated disc plan.")
             if args.blank_test_disc:
                 if args.paths:
                     raise CliError("USAGE", "The blank test-disc plan uses the built-in session A files.")
                 from physical import prepare_first_plan
-                result = prepare_first_plan()
+                result = prepare_first_plan(experimental_dvd_r=args.experimental_dvd_r)
             elif not args.paths:
                 raise CliError("USAGE", "Select at least one file or directory to append.")
             elif args.test_disc:
                 from physical import prepare_plan
-                result = prepare_plan(args.paths)
+                result = prepare_plan(args.paths, experimental_dvd_r=args.experimental_dvd_r)
             else:
                 result = create_plan(args.fixture, args.paths)
         elif args.command == "build":
@@ -235,6 +240,8 @@ def main(argv=None):
         else:
             reason, message = "COMMAND_FAILED", "SameDisc could not complete the operation. Check the inputs and drive."
         details = error.details if isinstance(error, CliError) else {}
+        if isinstance(error, DiscStatusError) and error.medium:
+            details = {"medium": error.medium}
         emit({"status": "rejected", "reason": reason, "message": message, **details}, json_output)
         return 2 if reason == "USAGE" else 1
     emit(result, args.json)

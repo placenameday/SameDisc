@@ -109,8 +109,8 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
     payload = work / "新增.txt"
     payload.write_bytes(b"synthetic extra\n")
     with (mock.patch("physical.Path.home", return_value=work / "home"),
-          mock.patch("physical.current_cd", side_effect=drive.snapshot),
-          mock.patch("dedicated_cd.current_cd", side_effect=drive.snapshot),
+          mock.patch("physical.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd.current_disc", side_effect=drive.snapshot),
           mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
           mock.patch("physical._burn_image", side_effect=drive.write),
           mock.patch("physical.subprocess.run", side_effect=command),
@@ -151,7 +151,7 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
             with mock.patch("physical._require_same_disc", side_effect=fail_after_claim):
                 report = physical.append_once(path, lambda _: True)
             assert report["status"] == "not_written" and report["reason"] == "DISC_CHANGED"
-            with mock.patch("physical.current_cd", side_effect=AssertionError("no device read expected")):
+            with mock.patch("physical.current_disc", side_effect=AssertionError("no device read expected")):
                 assert physical.verify_plan(path)["status"] == "not_written"
             assert drive.writes == 0
             return
@@ -159,7 +159,7 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
         drive.exit_code = native_exit
 
         def try_verify_during_write(image, lock_fd):
-            with mock.patch("physical.current_cd", side_effect=AssertionError("device is writing")):
+            with mock.patch("physical.current_disc", side_effect=AssertionError("device is writing")):
                 assert physical.verify_plan(path)["status"] == "write_in_progress"
             return drive.write(image, lock_fd)
 
@@ -255,9 +255,9 @@ def test_first_session(work):
         return True
 
     with (mock.patch("physical.Path.home", return_value=work / "home"),
-          mock.patch("physical.blank_cd", side_effect=identify_blank),
-          mock.patch("physical.current_cd", side_effect=drive.snapshot),
-          mock.patch("dedicated_cd.current_cd", side_effect=drive.snapshot),
+          mock.patch("physical.blank_disc", side_effect=identify_blank),
+          mock.patch("physical.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd.current_disc", side_effect=drive.snapshot),
           mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
           mock.patch("physical._burn_image", side_effect=write_first),
           mock.patch("physical.subprocess.run", side_effect=command),
@@ -294,14 +294,14 @@ def test_failed_media(work):
             ("NO_WRITABLE_SPACE", dict(status, nwa=[]), tracks),
             ("DAMAGED_TRACK", status, [replace(tracks[0], damaged=True), tracks[1]]),
         ):
-            with mock.patch("physical.current_cd", return_value=(media, observed_tracks, identity)), redirect_stdout(StringIO()) as output:
+            with mock.patch("physical.current_disc", return_value=(media, observed_tracks, identity)), redirect_stdout(StringIO()) as output:
                 assert cli.main(["plan", "--test-disc", "sample.txt", "--json"]) == 1
             assert json.loads(output.getvalue())["reason"] == reason
 
     plan = {"plan_id": "test", "disc": {}, "kind": physical.PLAN_KIND}
     path = work / "plan.json"
     for reason, expected in (("DEVICE_BUSY", "awaiting_readback"), ("READ_ONLY_MEDIA", "verify_failed")):
-        with mock.patch("physical.current_cd", side_effect=DiscStatusError(reason, "fixture")):
+        with mock.patch("physical.current_disc", side_effect=DiscStatusError(reason, "fixture")):
             report = physical._readback_status(path, plan, native_exit=0, write_reason=None)
         assert report["status"] == expected and report["reason"] == reason
     size = subprocess.CompletedProcess("mock size", 0, b"Blocks needed: 200\n", b"")
@@ -372,9 +372,9 @@ def test_default_burn(work):
         return result
 
     with (mock.patch("physical.Path.home", return_value=work / "home"),
-          mock.patch("physical.blank_cd", side_effect=identify_blank),
-          mock.patch("physical.current_cd", side_effect=snapshot),
-          mock.patch("dedicated_cd.current_cd", side_effect=snapshot),
+          mock.patch("physical.blank_disc", side_effect=identify_blank),
+          mock.patch("physical.current_disc", side_effect=snapshot),
+          mock.patch("dedicated_cd.current_disc", side_effect=snapshot),
           mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
           mock.patch("physical._burn_image", side_effect=write),
           mock.patch("physical.subprocess.run", side_effect=command),

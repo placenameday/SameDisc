@@ -75,7 +75,7 @@ def check_devices():
     inspect_json(device_xml(""), "NO_DISC")
     inspect_json(device_xml("<mediaIsBusy/>"), "DEVICE_BUSY")
     inspect_json(device_xml(PRESENT), "UNRECOGNIZED_DISC")
-    inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="DVD-R"/></mediaInfo>'), "UNSUPPORTED_MEDIA")
+    inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="DVD+R"/></mediaInfo>'), "UNSUPPORTED_MEDIA")
     inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="CD-R"/><blank/></mediaInfo>'), "BLANK_DISC")
     inspect_json(device_xml(PRESENT + '<mediaInfo/>'), "BAD_DEVICE_RESPONSE")
     inspect_json(b'<?xml version="1.0"?><root>', "BAD_DEVICE_RESPONSE")
