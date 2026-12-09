@@ -9,32 +9,15 @@
 在项目目录用 Python 3.11 或更新版本运行。
 
 ```sh
-./samedisc inspect --json
-./samedisc inspect --fixture windows
-
-preview_dir=$(mktemp -d)
-printf 'SameDisc preview\n' > "$preview_dir/note.txt"
-plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/note.txt" --json \
-  | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_path"])')
-./samedisc build --plan "$plan_path" --json
+./samedisc inspect
+./samedisc inspect --history
 ```
 
-`inspect` 默认只读检查当前光盘，也可以选用 `nero` 或 `windows` 夹具。上面的续刻镜像示例使用合成来源，需要 PATH 中的 `xorriso`。输出的计划和 `session.iso` 位于本机私有临时目录。`--json` 输出包含版本号、操作状态及原因码，供后续 UI 使用。
-
-## 从本机文件生成首段镜像
-
-将要收录的文件和目录传给 `plan --initial-image`，再用显示的计划路径构建镜像。
-
-```sh
-./samedisc plan --initial-image ./资料 ./说明.txt
-./samedisc build --plan "$PLAN_PATH"
-```
-
-`PLAN_PATH` 为第一条命令显示的计划路径。输出为可在 macOS 挂载的 `session.iso`，包含 ISO9660 和 Joliet 目录。构建会核对原名、目录和每个文件的 SHA-256，保留空目录和零字节文件。这个计划只生成本机镜像。
+`inspect` 只读检查当前光盘。`--history` 会逐段核对已录目录。需要供脚本读取时，可用 `--json` 获取版本号、操作状态及原因码。
 
 ## 专用 CD-R 验收
 
-在 Mac 上准备空白专用 CD-R 时，用 `./samedisc plan --blank-test-disc` 生成内置 A 数据的首刻计划。后续用 `append --plan` 确认并写入，读回核对内容及可追加状态。
+在 Mac 上准备空白专用 CD-R 时，用 `./samedisc plan --blank-test-disc` 查看内置 A 数据的首刻计划。SameDisc 会自动生成并校验写入数据。核对计划后，用 `append --plan` 确认并写入，再读回核对文件和可追加状态。
 
 用 Nero 或 Windows 自带的「使用 CD/DVD 播放器」模式准备专用盘时，首刻 `work/cd-01-source/A` 的内容并保持光盘开放。测试文件可用 `python3 fixtures/sessions.py` 生成。把盘交给 Mac 后，制定一次续刻计划。
 
@@ -62,6 +45,18 @@ plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/n
 ## 开发与测试
 
 在 macOS 上用 Python 3.11 或更高版本运行。测试依赖 PATH 中的 `xorriso`、`isoinfo` 和 `mkisofs`。后两者来自 cdrtools。
+
+以下命令使用合成来源复现镜像构建。计划和生成的镜像保存在本机私有临时目录。
+
+```sh
+./samedisc inspect --fixture windows
+
+preview_dir=$(mktemp -d)
+printf 'SameDisc preview\n' > "$preview_dir/note.txt"
+plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/note.txt" --json \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan_path"])')
+./samedisc build --plan "$plan_path" --json
+```
 
 ```sh
 python3 tests/offline_sessions.py

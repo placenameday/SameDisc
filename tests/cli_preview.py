@@ -75,6 +75,7 @@ def check_rejections(work):
     link.symlink_to(note)
     cli(work, "plan", "--fixture", "nero", str(link), reason="INVALID_INPUT")
     cli(work, "plan", str(note), reason="USAGE")
+    cli(work, "plan", "--initial-image", str(note), reason="USAGE")
     cli(work, "append", str(note), reason="USAGE")
 
     new = work / "新增.txt"
@@ -100,47 +101,9 @@ def check_rejections(work):
     print("PASS collisions, unsupported paths, physical commands unavailable, changed inputs/source, malformed plans")
 
 
-def check_initial_image(work):
-    folder = work / "首刻资料"
-    (folder / "空目录").mkdir(parents=True)
-    note = folder / "说明.txt"
-    data = b"first-session payload\n" * 200
-    note.write_bytes(data)
-    empty = work / "空文件.txt"
-    empty.touch()
-
-    planned = cli(work, "plan", "--initial-image", str(folder), str(empty))
-    assert planned["kind"] == "initial-image" and planned["target_lba"] == 0
-    assert (planned["new_files"], planned["new_directories"]) == (2, 2)
-    plan = Path(planned["plan_path"])
-    assert plan.parent.stat().st_mode & 0o077 == plan.stat().st_mode & 0o077 == 0
-    assert not (plan.parent / "fixture.iso").exists()
-    cli(work, "append", "--plan", str(plan), reason="INVALID_PLAN")
-
-    note.write_bytes(b"changed after planning")
-    cli(work, "build", "--plan", str(plan), reason="INPUT_CHANGED")
-    assert not (plan.parent / "session.iso").exists()
-    note.write_bytes(data)
-
-    built = cli(work, "build", "--plan", str(plan))
-    assert built["kind"] == "initial-image" and built["status"] == "verified" and built["target_lba"] == 0
-    image = Path(built["image_path"])
-    assert image.stat().st_mode & 0o077 == 0 and built["image_sha256"] == sha256(image.read_bytes()).hexdigest()
-    files, directories = read_image(image, 0, [(0, built["image_blocks"])])
-    assert directories == {"首刻资料", "首刻资料/空目录"}
-    assert {path: (entry.size, digest) for path, (entry, digest) in files.items()} == {
-        "首刻资料/说明.txt": (len(data), sha256(data).hexdigest()),
-        "空文件.txt": (0, sha256(b"").hexdigest()),
-    }
-    cli(work, "build", "--plan", str(plan), reason="OUTPUT_EXISTS")
-    print("PASS standalone first-session image: private plan, exact hashes, Chinese paths and empty directory")
-
-
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
             check_build(Path(folder), fixture_name, mode)
     with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
         check_rejections(Path(folder))
-    with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
-        check_initial_image(Path(folder))

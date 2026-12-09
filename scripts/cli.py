@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from xml.etree.ElementTree import ParseError
 
 from cd_device import DiscStatusError
-from cli_plan import INITIAL_IMAGE, CliError, MODE_NAMES, SCHEMA_VERSION, build_plan, create_initial_plan, create_plan
+from cli_plan import CliError, MODE_NAMES, SCHEMA_VERSION, build_plan, create_plan
 from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, InvalidImage
@@ -52,21 +52,20 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments():
-    parser = Parser(prog="samedisc", description="Inspect CD-R sessions, build images and verify dedicated test discs.")
+    parser = Parser(prog="samedisc", description="Inspect CD-R sessions, build append images and verify dedicated test discs.")
     parser.add_argument("--version", action="version", version=f"SameDisc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R or a synthetic source")
     inspect_modes = inspect.add_mutually_exclusive_group()
     inspect_modes.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
     inspect_modes.add_argument("--history", action="store_true", help="Check directories in earlier recorded sessions")
-    plan = subparsers.add_parser("plan", help="Prepare an offline image or a session for a dedicated CD-R")
+    plan = subparsers.add_parser("plan", help="Prepare a session for a synthetic source or a dedicated CD-R")
     sources = plan.add_mutually_exclusive_group(required=True)
     sources.add_argument("--fixture", choices=FIXTURES, help="Select a synthetic disc layout")
-    sources.add_argument("--initial-image", action="store_true", help="Plan a standalone ISO image from local files")
     sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A CD-R")
     sources.add_argument("--blank-test-disc", action="store_true", help="Prepare session A for a blank test CD-R")
     plan.add_argument("paths", nargs="*", metavar="PATH")
-    build = subparsers.add_parser("build", help="Generate and verify the planned offline image")
+    build = subparsers.add_parser("build", help="Generate and verify the planned offline append image")
     build.add_argument("--plan", type=Path, required=True)
     append = subparsers.add_parser("append", help="Confirm and attempt one physical write to a dedicated test disc")
     append.add_argument("--plan", type=Path, required=True)
@@ -123,11 +122,8 @@ def emit(result, json_output):
                 detail = session.get("message") or f"directory verified · {session['files']} files listed"
                 print(f"Session {session['session']} · {detail}")
     elif result["status"] == "planned":
-        if result.get("kind") == INITIAL_IMAGE:
-            print(f"Standalone ISO image · {result['new_files']} files · {result['new_directories']} directories")
-        else:
-            print(f"Synthetic {result['fixture']} source · keep {result['old_files']} files · add {result['new_files']} files")
-            print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
+        print(f"Synthetic {result['fixture']} source · keep {result['old_files']} files · add {result['new_files']} files")
+        print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
         print(f"New volume label {result['volume_label']}")
         print(f"Plan {result['plan_path']}")
     elif result["status"] == "ready":
@@ -153,8 +149,7 @@ def emit(result, json_output):
         if hint:
             print(hint)
     else:
-        kind = "standalone ISO image" if result.get("kind") == INITIAL_IMAGE else "synthetic append image"
-        print(f"Verified {kind} at LBA {result['target_lba']} · {result['image_blocks']} blocks")
+        print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
         print(f"Image {result['image_path']}")
         print(f"SHA-256 {result['image_sha256']}")
 
@@ -194,9 +189,7 @@ def main(argv=None):
                 from physical import prepare_first_plan
                 result = prepare_first_plan()
             elif not args.paths:
-                raise CliError("USAGE", "Select at least one file or directory.")
-            elif args.initial_image:
-                result = create_initial_plan(args.paths)
+                raise CliError("USAGE", "Select at least one file or directory to append.")
             elif args.test_disc:
                 from physical import prepare_plan
                 result = prepare_plan(args.paths)

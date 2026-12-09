@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -13,18 +14,17 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
 
-from append_image import build_append_image, verify_append_image, verify_initial_image
+from append_image import build_append_image, build_initial_image, verify_append_image, verify_initial_image
 from cd_device import DiscStatusError, blank_cd, current_cd
 from cli_plan import (
     SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, payload_blocks,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
 from dedicated_cd import ReadbackError, binding, prepare_source, verify_first_written, verify_written
-from fixture_disc import make_disc
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 from session_image import APPEND_VOLUME_ID
-from sessions import SESSIONS
+from sessions import SESSIONS, make_source
 
 
 IMAGE_NAME = "session.iso"
@@ -139,9 +139,10 @@ def prepare_first_plan():
     try:
         image = workspace / IMAGE_NAME
         with TemporaryDirectory(dir=workspace) as staging:
-            make_disc(Path(staging), "nero", volume_id=FIRST_VOLUME_ID).rename(image)
-        image.chmod(0o600)
-        blocks, digest = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
+            source = Path(staging) / "fixture-source"
+            make_source(source, SESSIONS[0])
+            additions = {path: (source / path, sha256(data).hexdigest()) for path, data in SESSIONS[0].items()}
+            blocks, digest = build_initial_image(image, additions, set(), volume_id=FIRST_VOLUME_ID)
         budget = _budget(image, blocks, None, disc)
         _require_same_disc(disc)
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name, "kind": FIRST_PLAN_KIND,

@@ -136,8 +136,8 @@ def _stage_additions(staging, additions, directories):
         _copy_staged(source, staging / path, expected_hash)
 
 
-def build_initial_image(output, additions, directories):
-    """Publish a verified standalone image at an unused local path."""
+def build_initial_image(output, additions, directories, *, volume_id):
+    """Prepare the verified image used internally for a first write."""
     output = _unused_output(output)
     mapped, expected = _initial_layout(additions, directories)
     with TemporaryDirectory(dir=output.parent, prefix=".initial-image-") as temporary:
@@ -145,8 +145,8 @@ def build_initial_image(output, additions, directories):
         staging = work / "files"
         image = work / "initial.iso"
         _stage_additions(staging, additions, mapped)
-        write_initial_iso(image, staging, APPEND_VOLUME_ID)
-        result = _verify_append(image, 0, {}, [], additions, expected)
+        write_initial_iso(image, staging, volume_id)
+        result = _verify_append(image, 0, {}, [], additions, expected, volume_id)
         # Publishing only the verified inode also rejects concurrent builds to the same path.
         os.link(image, output)
     return result
