@@ -21,9 +21,10 @@ MODE_NAMES = {1: "Mode 1", 2: "Mode 2 XA Form 1"}
 
 
 class CliError(ValueError):
-    def __init__(self, reason, message):
+    def __init__(self, reason, message, *, details=None):
         super().__init__(message)
         self.reason = reason
+        self.details = details if details is not None else {}
 
 
 def file_state(path, *, private=False):
@@ -128,8 +129,20 @@ def load_plan(path):
     return plan
 
 
+def payload_blocks(files):
+    return sum((file["bytes"] + BLOCK - 1) // BLOCK for file in files.values())
+
+
 def estimate_blocks(files):
-    return sum((file["bytes"] + BLOCK - 1) // BLOCK for file in files.values()) + DIRECTORY_ESTIMATE + SESSION_OVERHEAD
+    return payload_blocks(files) + DIRECTORY_ESTIMATE + SESSION_OVERHEAD
+
+
+def ensure_space(required, available):
+    if required > available:
+        raise CliError("INSUFFICIENT_SPACE",
+                       f"This session needs {required} blocks including reserved overhead. "
+                       f"The disc has {available} blocks available.",
+                       details={"required_blocks": required, "free_blocks": available})
 
 
 def create_plan(fixture, paths):
@@ -141,8 +154,7 @@ def create_plan(fixture, paths):
         source, _, original, _ = read_disc(image, fixture)
         files, directories = input_manifest(paths, original)
         estimate = estimate_blocks(files)
-        if estimate > FREE_BLOCKS:
-            raise CliError("INSUFFICIENT_SPACE", "The estimate exceeds the synthetic disc capacity.")
+        ensure_space(estimate, FREE_BLOCKS)
         _, source_sha256 = file_state(image, private=True)
         plan_path = workspace / "plan.json"
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
@@ -188,8 +200,7 @@ def build_plan(plan_path):
         blocks, digest = build_append_image(staged, metadata, source, NEXT_LBA, original, ranges,
                                             additions, set(directories))
         budget = blocks + SESSION_OVERHEAD
-        if budget > FREE_BLOCKS:
-            raise CliError("INSUFFICIENT_SPACE", "The generated image exceeds the synthetic disc capacity.")
+        ensure_space(budget, FREE_BLOCKS)
         try:
             os.link(staged, output)
         except FileExistsError as error:

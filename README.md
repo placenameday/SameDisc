@@ -2,7 +2,7 @@
 
 为 macOS 做一个轻量的光盘续刻工具，让 Nero 和 Windows 自带刻录写过的开放 CD-R 能接着刻，并保留中文文件名、目录和已有文件。首个目标是 ISO9660/Joliet CD-R，DVD-R 单独验证。
 
-项目目前可通过 `./samedisc` 只读检查 CD-R、预览测试文件并生成已校验的续刻镜像。初版也提供专用测试盘的确认、单次追加和读回入口，写入流程已用模拟设备测试，实体刻录待验收。 [CLI v0.1 设计](docs/tool-design.md)
+`v0.1.0-alpha.1` 是专用 CD-R 测试版。`./samedisc` 可以只读检查光盘、生成镜像、确认并写入一次、回验已刻文件。一张专用 CD-R 已通过 SameDisc 首刻、SameDisc 追加、Nero 再追加和 Mac 读回。普通文件盘的连续续刻及 DVD-R 仍待验收。 [CLI v0.1 设计](docs/tool-design.md)
 
 ## 试用命令行
 
@@ -23,7 +23,9 @@ plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/n
 
 ## 专用 CD-R 验收
 
-使用项目自带的合成数据。在一张专用 CD-R 上用 Nero 或 Windows 自带的「使用 CD/DVD 播放器」模式首刻 `work/cd-01-source/A` 的内容，保持光盘开放。测试文件可用 `python3 fixtures/sessions.py` 生成。把盘交给 Mac 后，制定一次续刻计划：
+在 Mac 上准备空白专用 CD-R 时，用 `./samedisc plan --blank-test-disc` 生成内置 A 数据的首刻计划。后续用 `append --plan` 确认并写入，读回核对内容及可追加状态。
+
+用 Nero 或 Windows 自带的「使用 CD/DVD 播放器」模式准备专用盘时，首刻 `work/cd-01-source/A` 的内容并保持光盘开放。测试文件可用 `python3 fixtures/sessions.py` 生成。把盘交给 Mac 后，制定一次续刻计划。
 
 ```sh
 ./samedisc plan --test-disc work/cd-01-source/B/*
@@ -33,11 +35,22 @@ plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/n
 
 写入期间请等工具返回再弹出光盘。SameDisc 会保护已开始的写入免受终端 Ctrl-C 中断。若另一终端正在写盘，`verify` 会先报告写入进行中。已验证读回后会清理临时镜像，保留私有计划供再次核对。结果仍不确定时保留镜像。
 
-专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。当前物理入口只接受符合项目已知夹具的开放 CD-R，需要一台 USB 光驱。DVD-R 另行验收。
+专用盘计划与写入记录保存在本机私有的 `~/Library/Application Support/SameDisc/`。当前物理入口接受空白专用 CD-R 的 A 首刻计划，以及符合项目夹具的开放 CD-R 续刻计划。两种计划均需要一台 USB 光驱。DVD-R 另行验收。
+
+## 光盘异常时怎么做
+
+| 现象 | SameDisc 的处理 | 下一步 |
+|---|---|---|
+| 盘满或新文件放不下 | 在写入前停止。空间不足时显示可用块数和含会话预留的所需块数 | 选少一些新文件，或换一张空白盘 |
+| 已封盘或系统识别为只读 CD-ROM | `inspect` 显示原因，物理写入入口停止 | 若 Finder 能打开，先复制还需要的文件。新文件可写到新盘 |
+| 光驱报告坏轨、目录无法验证或扇区读出失败 | 停止写入，可以检查各已写会话的目录 | 运行 `./samedisc inspect --history`，找出仍能读出目录的旧会话 |
+| 光驱忙碌、等待读回或写入结果不明 | 保留写入记录和已验证镜像，通过原计划读回复查 | 等光驱空闲后运行 `./samedisc verify --plan PLAN_PATH` |
+
+`inspect --history` 只报告区段、目录验证状态和文件数量。目录读得出时，文件内容仍应单独核对。`--json` 在可处理的异常中提供 `reason` 和 `hint`，空间不足时还提供 `required_blocks` 和 `free_blocks`。脚本可根据 `status` 区分 `verified` 和 `awaiting_readback`。
 
 ## 开发与测试
 
-在 macOS 上用 Python 3 运行。测试依赖 PATH 中的 `xorriso`、`isoinfo` 和 `mkisofs`。后两者来自 cdrtools。
+在 macOS 上用 Python 3.11 或更高版本运行。测试依赖 PATH 中的 `xorriso`、`isoinfo` 和 `mkisofs`。后两者来自 cdrtools。
 
 ```sh
 python3 tests/offline_sessions.py
@@ -49,12 +62,12 @@ python3 tests/dedicated_workflow.py
 python3 tests/macos_visibility.py
 ```
 
-这些测试覆盖 Mode 1、XA Form 1、中文名、混合区段、计划校验和设备状态脱敏。`dedicated_workflow.py` 用文件模拟写入、超时和弹出后读回，不向光驱发命令。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
+这些测试覆盖 Mode 1、XA Form 1、中文名、混合区段、计划校验和设备状态脱敏。`preview_boundaries.py` 覆盖盘满、封盘、坏段和扇区短读。`dedicated_workflow.py` 用文件模拟写入、超时及弹出后读回。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
 
 提交问题时请提供可复现的合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
 
 ## English
 
-SameDisc is an early-stage macOS tool for continuing open ISO 9660/Joliet CD-R sessions, including discs recorded with Nero or Windows Explorer. The repository contains the prototype core, synthetic tests, and a [CLI design](docs/tool-design.md). DVD-R support will be validated separately.
+SameDisc is an early-stage macOS CLI for ISO 9660/Joliet CD-R sessions. This alpha supports read-only inspection and guarded writes to dedicated test discs. A dedicated CD-R passed initial writing and appending with SameDisc, appending with Nero, and readback on macOS. Broader CD-R writing and DVD-R support are pending validation. See the [CLI design](docs/tool-design.md).
 
 [MIT License](LICENSE)

@@ -8,7 +8,9 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from iso9660 import BLOCK, CD_DATA_PAYLOAD, InvalidImage, descriptors, hash_entry, tree, verify_path_tables
+from iso9660 import (
+    BLOCK, CD_DATA_PAYLOAD, InvalidImage, UnsupportedFilesystem, descriptors, hash_entry, tree, verify_path_tables,
+)
 from joliet_names import check_name, validate_names
 
 
@@ -23,7 +25,7 @@ def validate_range(lba, count, ranges):
 def read_trees(read, validate, start, *, allow_unpadded_directories=False):
     iso, joliet = descriptors(read, start, data_only=True)
     if not joliet:
-        raise InvalidImage("missing Joliet descriptor")
+        raise UnsupportedFilesystem("missing Joliet descriptor")
     supplementary = joliet[max(joliet)]
     iso_root, primary_entries = tree(read, validate, iso, joliet=False, max_directory_blocks=128,
                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)

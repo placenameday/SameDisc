@@ -2,6 +2,7 @@
 """Regression checks for device privacy and input rejection."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 from hashlib import sha256
 from io import StringIO
 import json
@@ -50,14 +51,15 @@ def read_status(reply, *args, **kwargs):
     return subprocess.CompletedProcess(args[0], 0, values[args[0]], b"")
 
 
-def inspect_json(reply, reason, *, files_read=False):
+def inspect_json(reply, reason, *, files_read=False, history=False, probe=None):
     stdout, stderr = StringIO(), StringIO()
     real_open = os.open
     with (mock.patch("cd_device.subprocess.run", side_effect=lambda *args, **kwargs: read_status(reply, *args, **kwargs)),
-          mock.patch("cli.os.open", side_effect=lambda path, flags: real_open(os.devnull, flags)),
-          mock.patch("cli.capture_session_metadata", return_value=({}, {NAME: Entry(20, 3, False)}, [])) as capture,
+          mock.patch("disc_diagnostics.os.open", side_effect=lambda path, flags: real_open(os.devnull, flags)),
+          mock.patch("disc_diagnostics.capture_session_metadata", side_effect=probe,
+                     return_value=({}, {NAME: Entry(20, 3, False)}, [])) as capture,
           redirect_stdout(stdout), redirect_stderr(stderr)):
-        result = cli.main(["inspect", "--json"])
+        result = cli.main(["inspect", "--json", *(["--history"] if history else [])])
     text = stdout.getvalue() + stderr.getvalue()
     assert all(sentinel not in text for sentinel in (SERIAL, LABEL, NAME)), text
     report = json.loads(stdout.getvalue())
@@ -98,6 +100,44 @@ def check_devices():
     print("PASS read-only device allowlist, reason codes, and private markers absent from CLI output")
 
 
+def check_disc_failures():
+    readonly = device_xml(PRESENT + '<mediaInfo><mediaType value="CD-ROM"/></mediaInfo>')
+    assert "writable CD-R" in inspect_json(readonly, "READ_ONLY_MEDIA")["hint"]
+    ongoing = PRESENT + f"<mediaInfo>{MEDIUM}{TRACK}{IDENTITY}<appendable/>"
+    full = device_xml(ongoing + '<freeSpace blockCount="0"/></mediaInfo>')
+    report = inspect_json(full, "DISC_FULL", files_read=True)
+    assert report["files"] == 1 and report["free_blocks"] == 0 and not report["appendable"]
+    unknown = inspect_json(device_xml(ongoing + "</mediaInfo>"), "NO_WRITABLE_SPACE", files_read=True)
+    assert unknown["free_blocks"] is None and not unknown["appendable"]
+
+    track1 = TRACK.removeprefix("<trackInfoList>").removesuffix("</trackInfoList>")
+    track2 = ('<trackinfo><trackNumber value="2"/><sessionNumber value="2"/><dataMode value="1"/>'
+              '<startAddress blockAddress="12000"/><size blockCount="400"/>{}</trackinfo>')
+    for marked, expected in (("<damaged/>", "DAMAGED_TRACK"), ("", "DIRECTORY_UNVERIFIED")):
+        track_list = f"<trackInfoList>{track1}{track2.format(marked)}</trackInfoList>"
+        disc = device_xml(PRESENT + f"<mediaInfo>{MEDIUM}{track_list}{IDENTITY}</mediaInfo>")
+
+        def read_directory(tracks, read, *, source_session, **kwargs):
+            if source_session == 2:
+                raise InvalidImage(NAME)
+            return {}, {NAME: Entry(20, 3, False)}, []
+
+        history = inspect_json(disc, expected, files_read=True, history=True, probe=read_directory)
+        assert not history["appendable"] and history["history"][0]["files"] == 1
+        assert history["history"][1]["reason"] == expected and "inspect --history" in history["hint"]
+
+    def short_read(tracks, read, **kwargs):
+        read(16)
+
+    report = inspect_json(full, "DISC_READ_FAILED", files_read=True, probe=short_read)
+    assert "inspect --history" in report["hint"]
+    stdout = StringIO()
+    with mock.patch("cli.create_plan", side_effect=OSError(errno.ENOSPC, NAME)), redirect_stdout(stdout):
+        assert cli.main(["plan", "--fixture", "nero", "sample.txt", "--json"]) == 1
+    assert json.loads(stdout.getvalue())["reason"] == "WORKSPACE_FULL" and NAME not in stdout.getvalue()
+    print("PASS full, closed, unknown capacity, short read, damaged history and local storage diagnostics")
+
+
 def check_image_boundaries(work):
     with mock.patch("cd_device.commands", side_effect=AssertionError("fixture touched the device")):
         fixture = make_disc(work, "nero")
@@ -131,6 +171,7 @@ def check_image_boundaries(work):
                 cli_plan.create_plan("nero", [str(path)])
             except cli_plan.CliError as error:
                 assert error.reason == "INSUFFICIENT_SPACE"
+                assert error.details["required_blocks"] > error.details["free_blocks"] == 1
             else:
                 raise AssertionError("capacity limit bypassed")
     print("PASS core rejects conflicting names and boot records; fixture remains isolated from devices")
@@ -138,5 +179,6 @@ def check_image_boundaries(work):
 
 if __name__ == "__main__":
     check_devices()
+    check_disc_failures()
     with TemporaryDirectory(prefix="samedisc-boundaries-") as directory:
         check_image_boundaries(Path(directory))

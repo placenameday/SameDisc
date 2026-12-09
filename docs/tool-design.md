@@ -2,7 +2,7 @@
 
 首版做一个名为 `samedisc` 的轻量 CLI。日常续刻只需要一条主命令。诊断、镜像生成和写后核对也可以分别运行。后续的原生 SwiftUI 单窗口应用复用同一套核心和确认流程。
 
-当前可运行 `./samedisc inspect [--fixture nero|windows]`、`./samedisc plan --fixture nero|windows <路径…>` 和 `./samedisc build --plan <计划>`。专用盘使用 `./samedisc plan --test-disc <路径…>` 直接产生待确认的已验证镜像，随后使用 `append --plan` 和 `verify --plan`。下表中的单命令 `append <路径…>` 留待专用盘验收后评估。
+当前可运行 `./samedisc inspect [--fixture nero|windows]`、`./samedisc plan --fixture nero|windows <路径…>` 和 `./samedisc build --plan <计划>`。空白专用盘的首刻使用 `plan --blank-test-disc`，已有内置 A 数据的专用盘使用 `plan --test-disc <路径…>`。两个入口都会生成待确认的已验证镜像，随后使用 `append --plan` 和 `verify --plan`。下表中的单命令 `append <路径…>` 留待评估。
 
 ## 首版范围
 
@@ -22,6 +22,8 @@
 | `samedisc verify --plan <写入计划> [--json]` | 只读复查。光驱弹出后可重插原盘继续校验，或用来判断一次中断写入的结果。 |
 
 所有命令均提供 `--help`。人读输出默认简短，优先显示状态、占用和下一步。当前预览只支持一台光驱，检测到多台时会停止，明确指定设备的入口留待实盘阶段验证。设备缺失时说明如何恢复。文件、镜像、盘面任一项变化都会让已验证计划失效。
+
+`inspect --history` 可逐段核对已录目录，只输出会话号、可验证的目录文件数和原因码。遇到坏轨或无法校验的最新目录时，可据此定位早期目录。目录可读与文件正文完整分别验收。
 
 以下是界面文案示例，数字为示意。
 
@@ -56,7 +58,7 @@ CD-R · 可追加 · 还有 510 MiB
 ## 给 SwiftUI 留的接口
 
 - 核心返回数据和结果，CLI 负责文字、确认提示和退出状态。SwiftUI 初版可在本机启动同一个可执行文件，无需重写光盘逻辑，也无需后台服务。
-- `--json` 的标准输出返回一份带 `schema_version` 的结果，诊断提示走标准错误。约定稳定字段 `status`、`reason`、`plan_id`，以及光盘和验证结果。机器调用依靠字段和原因码，文案可翻译。需要连续进度时再增加独立的 `--events` 事件流。
+- `--json` 的标准输出返回一份带 `schema_version` 的结果，进度提示走标准错误。约定稳定字段 `status`、`reason`、`plan_id`，以及光盘和验证结果。错误结果可附 `hint`，容量不足时附 `required_blocks`、`free_blocks`，单位均为 2,048 字节的用户数据块。机器调用依靠字段和原因码，文案可翻译。需要连续进度时再增加独立的 `--events` 事件流。
 - SwiftUI 先展示已验证计划，再在用户点击确认后提交对应的 `plan_id`。实现时为确认定义单次提交接口，沿用 CLI 的即时复核和写入记录。普通机器调用和预览都无法直接触发物理写入。
 
 建议状态与原因码如下，供终端和 UI 共用。

@@ -15,6 +15,10 @@ class InvalidImage(ValueError):
     pass
 
 
+class UnsupportedFilesystem(InvalidImage):
+    pass
+
+
 def check_raw_header(sector, lba, mode):
     if len(sector) != RAW_BLOCK or sector[:12] != SYNC or sector[15] != mode:
         raise InvalidImage(f"LBA {lba}: not a complete raw Mode {mode} sector")
@@ -65,9 +69,9 @@ def record(data, bias, *, reject_hidden=False):
     if length < 34 or data[0] != length or 33 + data[32] > length or not data[32]:
         raise InvalidImage("invalid directory record length")
     if data[1] or data[25] & 0xA0 or data[26] or data[27] or both(data[28:32], 2) != 1:
-        raise InvalidImage("unsupported extended, interleaved, multi-extent or multi-volume record")
+        raise UnsupportedFilesystem("unsupported extended, interleaved, multi-extent or multi-volume record")
     if reject_hidden and data[25] & 0x01:
-        raise InvalidImage("hidden directory records cannot be preserved for append")
+        raise UnsupportedFilesystem("hidden directory records cannot be preserved for append")
     entry = Entry(both(data[2:10], 4) + bias, both(data[10:18], 4), bool(data[25] & 2))
     return data[33:33 + data[32]], entry
 
@@ -93,7 +97,7 @@ def descriptors(read, session, *, data_only=False):
                 raise InvalidImage("duplicate Joliet volume descriptor at one level")
             joliet[level] = block
         elif data_only and block[0] != 1:
-            raise InvalidImage(f"LBA {lba}: unsupported volume descriptor type {block[0]} for append")
+            raise UnsupportedFilesystem(f"LBA {lba}: unsupported volume descriptor type {block[0]} for append")
     raise InvalidImage("missing descriptor terminator within probe limit")
 
 
@@ -119,7 +123,7 @@ def entry_name(identifier, joliet, is_directory):
 def tree(read, validate, descriptor, *, joliet, bias=0, max_directory_blocks=4096,
          allow_unpadded_directories=False, reject_hidden=False):
     if both(descriptor[128:132], 2) != BLOCK:
-        raise InvalidImage("unsupported logical block size")
+        raise UnsupportedFilesystem("unsupported logical block size")
     marker, root = record(descriptor[156:190], bias, reject_hidden=reject_hidden)
     if marker != b"\0" or not root.directory:
         raise InvalidImage("invalid root directory record")

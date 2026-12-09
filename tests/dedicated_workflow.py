@@ -222,6 +222,102 @@ def test_interrupt(work):
     print("PASS simulated writer survives terminal Ctrl-C; CLI restores its signal handler")
 
 
+def test_first_session(work):
+    drive = FileDrive(work, "nero")
+    drive_info = drive.snapshot()[0]["drive"]
+    blank = {"drive": drive_info, "device": drive.device, "medium": "CD-R", "session": 0, "next_lba": 0,
+             "free_blocks": FREE_BLOCKS, "insertion_sha256": "a" * 64}
+    real_run = subprocess.run
+
+    def command(args, **kwargs):
+        if args[0] == "xorriso":
+            assert all(not str(argument).startswith(("/dev/", "stdio:/dev/")) for argument in args)
+            return real_run(args, **kwargs)
+        assert args[:3] == ["/usr/bin/drutil", "size", "-nodrive"], args
+        blocks = Path(args[3]).stat().st_size // BLOCK
+        return subprocess.CompletedProcess(args, 0, f"Blocks needed: {blocks}\n".encode(), b"")
+
+    def identify_blank():
+        if drive.writes:
+            raise DiscStatusError("NOT_BLANK_CD", "The disc now contains a recorded session.")
+        return blank.copy()
+
+    def write_first(image, _lock_fd):
+        assert not drive.writes
+        drive.writes += 1
+        drive.source = image.read_bytes()
+        drive.base = replace(drive.base, blocks=len(drive.source) // BLOCK)
+        return subprocess.CompletedProcess("mock first write", 0)
+
+    def swap(_):
+        blank["insertion_sha256"] = "b" * 64
+        return True
+
+    with (mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("physical.blank_cd", side_effect=identify_blank),
+          mock.patch("physical.current_cd", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd.current_cd", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
+          mock.patch("physical._burn_image", side_effect=write_first),
+          mock.patch("physical.subprocess.run", side_effect=command),
+          mock.patch("physical.subprocess.check_output", return_value=b"1  vendor Test Optical Drive  1 USB Unsupported\n")):
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main(["plan", "--blank-test-disc", "--json"]) == 0
+        prepared = json.loads(stdout.getvalue())
+        path = Path(prepared["plan_path"])
+        assert [prepared[key] for key in ("source_session", "target_session", "target_lba", "new_files")] == [0, 1, 0, 4]
+        assert prepared["keep_open"] and "insertion_sha256" not in prepared
+        assert physical.append_once(path, lambda _: False)["status"] == "cancelled"
+        expect_reason("DISC_CHANGED", lambda: physical.append_once(path, swap))
+        blank["insertion_sha256"] = "a" * 64
+        assert drive.writes == 0
+        outcome = physical.append_once(path, lambda _: True)
+        assert outcome["status"] == "verified" and outcome["files"] == 4 and outcome["session"] == 1, outcome
+        assert outcome["image_sha256"] == prepared["image_sha256"] and outcome["next_lba"] == NEXT_LBA
+        expect_reason("ATTEMPT_EXISTS", lambda: physical.append_once(path, lambda _: True))
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main(["plan", "--blank-test-disc", "--json"]) == 1
+        assert json.loads(stdout.getvalue())["reason"] == "NOT_BLANK_CD"
+        drive.source = bytes([1 ^ drive.source[0]]) + drive.source[1:]
+        assert physical.verify_plan(path)["reason"] == "READBACK_MISMATCH"
+    print("PASS first session: recheck blank insertion, one authorized write, exact readback and corruption rejection")
+
+
+def test_failed_media(work):
+    drive = FileDrive(work, "nero")
+    status, tracks, identity = drive.snapshot()
+    with mock.patch("dedicated_cd._read_track", side_effect=AssertionError("unsafe disc opened")):
+        for reason, media, observed_tracks in (
+            ("DISC_FULL", dict(status, free_blocks=0), tracks),
+            ("DISC_CLOSED", dict(status, appendable=False), tracks),
+            ("NO_WRITABLE_SPACE", dict(status, nwa=[]), tracks),
+            ("DAMAGED_TRACK", status, [replace(tracks[0], damaged=True), tracks[1]]),
+        ):
+            with mock.patch("physical.current_cd", return_value=(media, observed_tracks, identity)), redirect_stdout(StringIO()) as output:
+                assert cli.main(["plan", "--test-disc", "sample.txt", "--json"]) == 1
+            assert json.loads(output.getvalue())["reason"] == reason
+
+    plan = {"plan_id": "test", "disc": {}, "kind": physical.PLAN_KIND}
+    path = work / "plan.json"
+    for reason, expected in (("DEVICE_BUSY", "awaiting_readback"), ("READ_ONLY_MEDIA", "verify_failed")):
+        with mock.patch("physical.current_cd", side_effect=DiscStatusError(reason, "fixture")):
+            report = physical._readback_status(path, plan, native_exit=0, write_reason=None)
+        assert report["status"] == expected and report["reason"] == reason
+    size = subprocess.CompletedProcess("mock size", 0, b"Blocks needed: 200\n", b"")
+    capacity = physical.SESSION_OVERHEAD + 200
+    with mock.patch("physical.subprocess.run", return_value=size):
+        assert physical._budget(path, 200, None, {"next_lba": 0, "free_blocks": capacity}) == capacity
+        try:
+            physical._budget(path, 200, None, {"next_lba": 0, "free_blocks": capacity - 1})
+        except CliError as error:
+            assert error.reason == "INSUFFICIENT_SPACE"
+            assert error.details == {"required_blocks": capacity, "free_blocks": capacity - 1}
+        else:
+            raise AssertionError("An image over capacity passed native sizing")
+    assert not drive.writes
+    print("PASS known unsafe media rejected before sector reads and terminal readback status distinguished")
+
+
 if __name__ == "__main__":
     for selected in ("nero", "windows"):
         with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
@@ -237,3 +333,7 @@ if __name__ == "__main__":
         print("PASS native failure exit code survives readback without raw diagnostics")
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
         test_interrupt(Path(folder))
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        test_first_session(Path(folder))
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        test_failed_media(Path(folder))

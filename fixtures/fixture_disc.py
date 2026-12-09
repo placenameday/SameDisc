@@ -60,12 +60,12 @@ def raw_sector(lba, payload, mode):
     return (SYNC + address + bytes([mode]) + subheader + payload).ljust(RAW_BLOCK, b"\0")
 
 
-def make_disc(work, fixture):
+def make_disc(work, fixture, *, volume_id="SAMEDISC_FIXTURE"):
     image = work / "fixture.iso"
     directory = work / "fixture-source"
     make_source(directory, SESSIONS[0])
     result = subprocess.run(
-        ["xorriso", "-no_rc", "-as", "mkisofs", "-J", "--norock", "-V", "SAMEDISC_FIXTURE",
+        ["xorriso", "-no_rc", "-as", "mkisofs", "-J", "--norock", "-V", volume_id,
          "-o", str(image), str(directory)], capture_output=True, timeout=60,
     )
     if result.returncode:

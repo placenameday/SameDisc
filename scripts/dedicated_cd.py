@@ -8,9 +8,10 @@ from pathlib import PurePosixPath
 import re
 import stat
 
-from cd_device import current_cd
+from cd_device import DiscStatusError, current_cd, read_raw_sector, write_blocker
 from check_cd01 import SESSIONS, initial_track
-from iso9660 import CD_DATA_PAYLOAD, RAW_BLOCK, InvalidImage, hash_entry
+from iso9660 import CD_DATA_PAYLOAD, RAW_BLOCK, InvalidImage, UnsupportedFilesystem, hash_entry
+from joliet_names import JolietNameError
 from session_image import capture_session_metadata, validate_range
 
 
@@ -32,12 +33,11 @@ def binding(snapshot):
     if not isinstance(identity, str) or not identity.strip():
         raise InvalidImage("the CD-R has no usable disc identity")
 
+    if blocker := write_blocker(status, tracks):
+        raise blocker
     recorded = [track for track in tracks if not track.blank]
     blanks = [track for track in tracks if track.blank]
-    free_blocks = status.get("free_blocks")
-    if (status.get("appendable") is not True or type(free_blocks) is not int or free_blocks <= 0
-            or not recorded or len(blanks) != 1 or blanks[0].damaged
-            or any(track.start < 0 or track.blocks <= 0 for track in recorded)):
+    if (not recorded or len(blanks) != 1 or any(track.start < 0 or track.blocks <= 0 for track in recorded)):
         raise InvalidImage("the CD-R has no usable appendable track layout")
     next_lba = blanks[0].next_lba
     if (type(next_lba) is not int or status.get("nwa") != [next_lba]
@@ -45,14 +45,14 @@ def binding(snapshot):
         raise InvalidImage("the CD-R has no unambiguous next writable address")
 
     return {"identity_sha256": sha256(identity.encode("utf-8")).hexdigest(), "device": device,
-            "drive": drive.copy(), "medium": status["medium"], "free_blocks": free_blocks,
+            "drive": drive.copy(), "medium": status["medium"], "free_blocks": status["free_blocks"],
             "next_lba": next_lba, "tracks": [asdict(track) for track in tracks],
             "session": max(track.session for track in recorded)}
 
 
 def _require_same_snapshot(snapshot):
     if current_cd() != snapshot:
-        raise InvalidImage("the drive or disc changed during CD-01 verification")
+        raise DiscStatusError("DISC_CHANGED", "The drive or disc changed during verification.")
 
 
 @contextmanager
@@ -68,7 +68,7 @@ def _read_track(snapshot, track, blocks):
 
             def read_raw(lba):
                 validate_range(lba, 1, ranges)
-                return os.pread(fd, RAW_BLOCK, lba * RAW_BLOCK)
+                return read_raw_sector(fd, lba)
 
             yield read_raw
     except OSError:
@@ -92,10 +92,12 @@ def _verify_session_a(snapshot, source):
     with _read_track(snapshot, source, source.blocks) as read_raw:
         try:
             metadata, previous, old_ranges = capture_session_metadata(
-                tracks, read_raw, source_session=source.session, expected_files=len(fixture), added_name=None,
+                tracks, read_raw, source_session=source.session, expected_files=None, added_name=None,
             )
+        except (UnsupportedFilesystem, JolietNameError):
+            raise DiscStatusError("UNSUPPORTED_FORMAT", "The source has unsupported directory features.") from None
         except InvalidImage:
-            raise InvalidImage("could not verify the CD-01 ISO9660 and Joliet metadata") from None
+            raise DiscStatusError("DIRECTORY_UNVERIFIED", "The source ISO9660/Joliet directory could not be verified.") from None
         directories = {path for path, entry in previous.items() if entry.directory}
         expected_dirs = {str(parent) for path in fixture for parent in PurePosixPath(path).parents if parent.parts}
         files = {path: entry for path, entry in previous.items() if not entry.directory}
@@ -117,6 +119,26 @@ def _verify_session_a(snapshot, source):
     return metadata, previous, old_ranges
 
 
+def verify_first_written(snapshot, expected, image_blocks, image_sha256):
+    status, tracks, _ = snapshot
+    if status.get("drive") != expected["drive"] or status.get("medium") != expected["medium"]:
+        raise ReadbackError("DISC_CHANGED", "The drive or medium does not match the first-session plan.")
+    current = binding(snapshot)
+    track = initial_track(status, tracks)
+    if track.blocks < image_blocks:
+        raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "The first track is shorter than the approved image.")
+    digest = sha256()
+    with _read_track(snapshot, track, image_blocks) as read_raw:
+        decode = CD_DATA_PAYLOAD[track.mode]
+        for lba in range(image_blocks):
+            digest.update(decode(read_raw(lba), lba))
+    if digest.hexdigest() != image_sha256:
+        raise ReadbackError("READBACK_MISMATCH", "The first track does not match the approved image SHA-256.")
+    _verify_session_a(snapshot, track)
+    return {"session": 1, "next_lba": current["next_lba"], "free_blocks": current["free_blocks"],
+            "files": len(SESSIONS[0]), "image_sha256": image_sha256}
+
+
 def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
     """Verify the recorded add-on against the previously verified local image."""
     if (type(image_blocks) is not int or image_blocks < 19 or not isinstance(image_sha256, str)
@@ -128,8 +150,6 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
             or sha256(identity.encode("utf-8")).hexdigest() != expected_binding.get("identity_sha256")
             or status.get("drive") != expected_binding.get("drive") or status.get("medium") != expected_binding.get("medium")):
         raise ReadbackError("DISC_CHANGED", "The drive or disc does not match the CD-01 plan.")
-    if status.get("appendable") is False:
-        raise ReadbackError("DISC_CLOSED", "The inserted disc is no longer open for append.")
     current = binding(snapshot)
     recorded = [track for track in tracks if not track.blank]
     prior_layout = expected_binding.get("tracks")

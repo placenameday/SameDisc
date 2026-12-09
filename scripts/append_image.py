@@ -39,7 +39,7 @@ def _copy_staged(source, target, expected_hash):
         raise InvalidImage(f"staged file SHA-256 mismatch for {target.name!r}")
 
 
-def _verify_append(image, start, previous, old_ranges, additions, expected):
+def _verify_append(image, start, previous, old_ranges, additions, expected, volume_id=APPEND_VOLUME_ID):
     with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode) or not before.st_size or before.st_size % BLOCK:
@@ -63,7 +63,7 @@ def _verify_append(image, start, previous, old_ranges, additions, expected):
         _, iso, joliet = read_trees(read, validate, start)
         validate_names(joliet)
         primary, _ = descriptors(read, start, data_only=True)
-        if primary[40:72].rstrip(b" ") != APPEND_VOLUME_ID.encode("ascii"):
+        if primary[40:72].rstrip(b" ") != volume_id.encode("ascii"):
             raise InvalidImage("the generated volume label differs from the planned label")
         if {path: entry.directory for path, entry in joliet.items()} != expected:
             raise InvalidImage("the new Joliet tree differs from the expected paths or types")
@@ -80,6 +80,13 @@ def _verify_append(image, start, previous, old_ranges, additions, expected):
             if hash_entry(read, entry) != expected_hash:
                 raise InvalidImage(f"new file SHA-256 mismatch: {path!r}")
         return blocks, verified_digest(handle, before)
+
+
+def verify_initial_image(image, files, volume_id):
+    additions = {path: (None, sha256(data).hexdigest()) for path, data in files.items()}
+    expected = dict.fromkeys(_mapped_directories(additions, set()), True)
+    expected.update(dict.fromkeys(additions, False))
+    return _verify_append(image, 0, {}, [], additions, expected, volume_id)
 
 
 def _append_layout(next_lba, previous, old_ranges, additions, directories):
