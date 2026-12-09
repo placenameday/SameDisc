@@ -40,9 +40,9 @@ def _copy_staged(source, target, expected_hash):
 
 
 def _verify_append(image, start, previous, old_ranges, additions, expected):
-    with image.open("rb") as handle:
+    with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
-        if not before.st_size or before.st_size % BLOCK:
+        if not stat.S_ISREG(before.st_mode) or not before.st_size or before.st_size % BLOCK:
             raise InvalidImage("image length is not a positive multiple of 2048 bytes")
         blocks = before.st_size // BLOCK
         new_ranges = [(start, start + blocks)]
@@ -82,13 +82,7 @@ def _verify_append(image, start, previous, old_ranges, additions, expected):
         return blocks, verified_digest(handle, before)
 
 
-def build_append_image(output, metadata, source, next_lba, previous, old_ranges, additions, directories):
-    """Publish a verified image at an unused path and return its block count and SHA-256."""
-    output = output.parent.resolve() / output.name
-    if output.is_relative_to(Path("/dev")):
-        raise InvalidImage("append image output must be a local file outside /dev")
-    if os.path.lexists(output):
-        raise FileExistsError(f"append image output already exists: {output}")
+def _append_layout(next_lba, previous, old_ranges, additions, directories):
     if not old_ranges or next_lba < max(end for _, end in old_ranges):
         raise InvalidImage("new session layout overlaps an existing session or has no source range")
 
@@ -100,6 +94,22 @@ def build_append_image(output, metadata, source, next_lba, previous, old_ranges,
     expected.update(dict.fromkeys(mapped, True))
     expected.update(dict.fromkeys(additions, False))
     validate_names(expected)
+    return mapped, expected
+
+
+def verify_append_image(image, next_lba, previous, old_ranges, additions, directories):
+    _, expected = _append_layout(next_lba, previous, old_ranges, additions, directories)
+    return _verify_append(image, next_lba, previous, old_ranges, additions, expected)
+
+
+def build_append_image(output, metadata, source, next_lba, previous, old_ranges, additions, directories):
+    """Publish a verified image at an unused path and return its block count and SHA-256."""
+    output = output.parent.resolve() / output.name
+    if output.is_relative_to(Path("/dev")):
+        raise InvalidImage("append image output must be a local file outside /dev")
+    if os.path.lexists(output):
+        raise FileExistsError(f"append image output already exists: {output}")
+    mapped, expected = _append_layout(next_lba, previous, old_ranges, additions, directories)
     descriptors(metadata.__getitem__, source.start, data_only=True)
 
     with TemporaryDirectory(dir=output.parent, prefix=".append-image-") as temporary:

@@ -25,17 +25,23 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments():
-    parser = Parser(prog="samedisc", description="Inspect CD-R sessions and try an offline append with synthetic sources.")
+    parser = Parser(prog="samedisc", description="Inspect CD-R sessions, build append images and verify dedicated test discs.")
     parser.add_argument("--version", action="version", version="SameDisc 0.1.0-dev")
     subparsers = parser.add_subparsers(dest="command", required=True)
     inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R or a synthetic source")
     inspect.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
-    plan = subparsers.add_parser("plan", help="Preview an offline append to a synthetic source")
-    plan.add_argument("--fixture", choices=FIXTURES, required=True, help="Select a synthetic disc layout")
+    plan = subparsers.add_parser("plan", help="Prepare an append from a synthetic source or a dedicated CD-R")
+    sources = plan.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--fixture", choices=FIXTURES, help="Select a synthetic disc layout")
+    sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A CD-R")
     plan.add_argument("paths", nargs="+", metavar="PATH")
     build = subparsers.add_parser("build", help="Generate and verify the planned offline append image")
     build.add_argument("--plan", type=Path, required=True)
-    for command in (inspect, plan, build):
+    append = subparsers.add_parser("append", help="Confirm and attempt one physical append to a dedicated test disc")
+    append.add_argument("--plan", type=Path, required=True)
+    verify = subparsers.add_parser("verify", help="Read back a dedicated disc after an append attempt")
+    verify.add_argument("--plan", type=Path, required=True)
+    for command in (inspect, plan, build, append, verify):
         command.add_argument("--json", action="store_true", help="Print one versioned JSON result")
     return parser
 
@@ -113,10 +119,42 @@ def emit(result, json_output):
         print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
         print(f"New volume label {result['volume_label']}")
         print(f"Plan {result['plan_path']}")
+    elif result["status"] == "ready":
+        emit_dedicated_summary(result, sys.stdout)
+    elif result["status"] == "cancelled":
+        print("Append cancelled before writing.")
+    elif result["status"] == "verified" and "image_path" not in result:
+        print(f"Readback verified · session {result['session']} · {result['files']} files")
+        print(f"Disc remains open · next writable LBA {result['next_lba']} · {result['free_blocks']} blocks free")
+        print(f"SHA-256 {result['image_sha256']}")
+    elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
+        messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
+                    "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}
+        print(result.get("message") or messages[result["status"]])
+        print(f"Read back with samedisc verify --plan {str(result['plan_path'])!r}")
     else:
         print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
         print(f"Image {result['image_path']}")
         print(f"SHA-256 {result['image_sha256']}")
+
+
+def emit_dedicated_summary(summary, stream):
+    print(f"{summary['drive']} ({summary['device']}) · {summary['medium']} · {summary['disc']}", file=stream)
+    print(f"Session {summary['source_session']} → {summary['target_session']} · LBA {summary['target_lba']} · keep open",
+          file=stream)
+    print(f"Prepared {summary['image_blocks']} blocks, budget {summary['budget_blocks']} of "
+          f"{summary['free_blocks']} free blocks · volume {summary['volume_label']}", file=stream)
+    print(f"SHA-256 {summary['image_sha256']}", file=stream)
+    print(f"Plan {summary['plan_path']}", file=stream)
+
+
+def confirm_write(summary):
+    if not sys.stdin.isatty():
+        raise CliError("CONFIRMATION_REQUIRED", "Run append in a terminal to approve the exact write plan.")
+    emit_dedicated_summary(summary, sys.stderr)
+    token = f"APPEND {summary['plan_id'][:12]}"
+    print(f"Type {token} to write this session once, or press Enter to cancel: ", file=sys.stderr, end="", flush=True)
+    return sys.stdin.readline().rstrip("\r\n") == token
 
 
 def main(argv=None):
@@ -127,9 +165,19 @@ def main(argv=None):
         if args.command == "inspect":
             result = inspect_fixture(args.fixture) if args.fixture else inspect_disc()
         elif args.command == "plan":
-            result = create_plan(args.fixture, args.paths)
-        else:
+            if args.test_disc:
+                from physical import prepare_plan
+                result = prepare_plan(args.paths)
+            else:
+                result = create_plan(args.fixture, args.paths)
+        elif args.command == "build":
             result = build_plan(args.plan.absolute())
+        elif args.command == "append":
+            from physical import append_once
+            result = append_once(args.plan.absolute(), confirm_write)
+        else:
+            from physical import verify_plan
+            result = verify_plan(args.plan.absolute())
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
         if isinstance(error, (CliError, DiscStatusError, JolietNameError)):
@@ -146,4 +194,4 @@ def main(argv=None):
             print(f"samedisc: {message}", file=sys.stderr)
         return 2 if reason == "USAGE" else 1
     emit(result, args.json)
-    return 0
+    return 1 if result["status"] in ("verify_failed", "write_unknown") else 0

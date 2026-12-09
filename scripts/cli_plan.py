@@ -81,10 +81,19 @@ def private_workspace(path):
         raise CliError("INVALID_PLAN", "Use a plan in its original private job directory.")
 
 
-def write_plan(path, plan):
+def write_plan(path, plan, *, durable=False):
     with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as handle:
         json.dump(plan, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+        if durable:
+            handle.flush()
+            os.fsync(handle.fileno())
+    if durable:
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
 
 
 def plan_digest(plan):
@@ -93,16 +102,20 @@ def plan_digest(plan):
     return sha256(canonical.encode("ascii")).hexdigest()
 
 
-def load_plan(path):
+def read_private_json(path):
     private_workspace(path.parent)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise CliError("INVALID_PLAN", "Use the private plan created by SameDisc.")
         try:
-            plan = json.load(handle)
+            return json.load(handle)
         except (ValueError, UnicodeError) as error:
             raise CliError("INVALID_PLAN", "The plan is not valid JSON.") from error
+
+
+def load_plan(path):
+    plan = read_private_json(path)
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
             or plan.get("workspace_id") != path.parent.name or not isinstance(plan.get("fixture"), str)
             or plan["fixture"] not in FIXTURES or not isinstance(plan.get("inputs"), list)
