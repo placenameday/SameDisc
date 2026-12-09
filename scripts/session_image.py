@@ -72,7 +72,7 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
     return metadata, joliet, old_ranges
 
 
-def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id="MACDISCAPPEND"):
+def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id="SAMEDISC"):
     with TemporaryDirectory(dir=private) as temp:
         source_map = Path(temp) / "metadata.iso"
         synthetic = Path(temp) / added_name

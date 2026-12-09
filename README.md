@@ -1,8 +1,8 @@
-# MacDiscAppend
+# SameDisc · 续刻
 
 为 macOS 做一个轻量的光盘续刻工具，让 Nero 和 Windows 自带刻录写过的开放 CD-R 能接着刻，并保留中文文件名、目录和已有文件。首个目标是 ISO9660/Joliet CD-R，DVD-R 单独验证。
 
-项目目前提供 CD-R 读取、区段镜像生成与校验的原型，以及可复现的合成测试。`macdisc` 命令正在筹备，接口见 [CLI v0.1 设计](docs/tool-design.md)。
+项目目前提供 CD-R 读取、区段镜像生成与校验的原型，以及可复现的合成测试。`samedisc` 命令正在筹备，接口见 [CLI v0.1 设计](docs/tool-design.md)。
 
 ## 开发与测试
 
@@ -21,6 +21,6 @@ python3 tests/macos_visibility.py
 
 ## English
 
-MacDiscAppend is an early-stage macOS tool for continuing open ISO 9660/Joliet CD-R sessions, including discs recorded with Nero or Windows Explorer. The repository contains the prototype core, synthetic tests, and a [CLI design](docs/tool-design.md). DVD-R support will be validated separately.
+SameDisc is an early-stage macOS tool for continuing open ISO 9660/Joliet CD-R sessions, including discs recorded with Nero or Windows Explorer. The repository contains the prototype core, synthetic tests, and a [CLI design](docs/tool-design.md). DVD-R support will be validated separately.
 
 [MIT License](LICENSE)
