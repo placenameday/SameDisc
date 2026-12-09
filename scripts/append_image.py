@@ -85,7 +85,11 @@ def _verify_append(image, start, previous, old_ranges, additions, expected, volu
 
 def verify_initial_image(image, files, volume_id):
     additions = {path: (None, sha256(data).hexdigest()) for path, data in files.items()}
-    _, expected = _initial_layout(additions, set())
+    return verify_initial_files(image, additions, set(), volume_id)
+
+
+def verify_initial_files(image, additions, directories, volume_id):
+    _, expected = _initial_layout(additions, directories)
     return _verify_append(image, 0, {}, [], additions, expected, volume_id)
 
 

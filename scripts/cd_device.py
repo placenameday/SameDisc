@@ -169,6 +169,8 @@ def blank_cd():
 
 def _current_cd():
     drive, state, media = _selected_media()
+    if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
+        raise DiscStatusError("BLANK_DISC", "The inserted CD-R has no recorded session.")
 
     disks = plistlib.loads(commands("/usr/sbin/diskutil", "list", "-plist", "external", "physical"))
     cd_disks = [
@@ -176,8 +178,6 @@ def _current_cd():
         if item.get("Content") == "CD_partition_scheme"
     ]
     if len(cd_disks) != 1:
-        if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
-            raise DiscStatusError("BLANK_DISC", "The inserted CD-R has no recorded session.")
         raise DiscStatusError("UNRECOGNIZED_DISC", "macOS did not report a unique CD-R device.")
     device = cd_disks[0]
     if not re.fullmatch(r"disk[0-9]+", device):
@@ -199,8 +199,6 @@ def _current_cd():
             track.find("damaged") is not None, None if nwa is None else int(nwa.get("blockAddress")),
         ))
     if not tracks:
-        if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
-            raise DiscStatusError("BLANK_DISC", "The inserted CD-R has no recorded session.")
         raise InvalidImage("no track geometry reported")
     identity = media.find("discInfo/discInfoBlock/discIdentification")
     if identity is None:

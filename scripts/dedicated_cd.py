@@ -85,19 +85,37 @@ def prepare_source(snapshot):
     return source, metadata, previous, old_ranges
 
 
+def prepare_data_source(snapshot):
+    """Read a verified directory from the latest supported data session."""
+    binding(snapshot)
+    _, tracks, _ = snapshot
+    recorded = [track for track in tracks if not track.blank]
+    numbers = list(range(1, len(recorded) + 1))
+    if ([track.number for track in recorded] != numbers or [track.session for track in recorded] != numbers
+            or any(track.mode not in CD_DATA_PAYLOAD for track in recorded)
+            or any(left.start + left.blocks > right.start for left, right in zip(recorded, recorded[1:]))):
+        raise DiscStatusError("UNSUPPORTED_FORMAT", "The disc must have one supported data track per session in order.")
+    source = recorded[-1]
+    with _read_track(snapshot, source, source.blocks) as read_raw:
+        metadata, previous, old_ranges = _capture(tracks, source.session, read_raw)
+    return source, metadata, previous, old_ranges
+
+
+def _capture(tracks, session, read_raw):
+    try:
+        return capture_session_metadata(tracks, read_raw, source_session=session, expected_files=None, added_name=None)
+    except (UnsupportedFilesystem, JolietNameError):
+        raise DiscStatusError("UNSUPPORTED_FORMAT", "The session has unsupported directory features.") from None
+    except InvalidImage:
+        raise DiscStatusError("DIRECTORY_UNVERIFIED", "The session's ISO9660/Joliet directory could not be verified.") from None
+
+
 def _verify_session_a(snapshot, source):
     _, tracks, _ = snapshot
     fixture = SESSIONS[0]
 
     with _read_track(snapshot, source, source.blocks) as read_raw:
-        try:
-            metadata, previous, old_ranges = capture_session_metadata(
-                tracks, read_raw, source_session=source.session, expected_files=None, added_name=None,
-            )
-        except (UnsupportedFilesystem, JolietNameError):
-            raise DiscStatusError("UNSUPPORTED_FORMAT", "The source has unsupported directory features.") from None
-        except InvalidImage:
-            raise DiscStatusError("DIRECTORY_UNVERIFIED", "The source ISO9660/Joliet directory could not be verified.") from None
+        metadata, previous, old_ranges = _capture(tracks, source.session, read_raw)
         directories = {path for path, entry in previous.items() if entry.directory}
         expected_dirs = {str(parent) for path in fixture for parent in PurePosixPath(path).parents if parent.parts}
         files = {path: entry for path, entry in previous.items() if not entry.directory}
@@ -119,54 +137,30 @@ def _verify_session_a(snapshot, source):
     return metadata, previous, old_ranges
 
 
-def verify_first_written(snapshot, expected, image_blocks, image_sha256):
-    status, tracks, _ = snapshot
-    if status.get("drive") != expected["drive"] or status.get("medium") != expected["medium"]:
-        raise ReadbackError("DISC_CHANGED", "The drive or medium does not match the first-session plan.")
-    current = binding(snapshot)
-    track = initial_track(status, tracks)
-    if track.blocks < image_blocks:
-        raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "The first track is shorter than the approved image.")
-    digest = sha256()
-    with _read_track(snapshot, track, image_blocks) as read_raw:
-        decode = CD_DATA_PAYLOAD[track.mode]
-        for lba in range(image_blocks):
-            digest.update(decode(read_raw(lba), lba))
-    if digest.hexdigest() != image_sha256:
-        raise ReadbackError("READBACK_MISMATCH", "The first track does not match the approved image SHA-256.")
-    _verify_session_a(snapshot, track)
-    return {"session": 1, "next_lba": current["next_lba"], "free_blocks": current["free_blocks"],
-            "files": len(SESSIONS[0]), "image_sha256": image_sha256}
-
-
-def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
-    """Verify the recorded add-on against the previously verified local image."""
+def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, check_fixture=True):
+    """Verify one new session and all prior track boundaries against the plan."""
     if (type(image_blocks) is not int or image_blocks < 19 or not isinstance(image_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)):
         raise InvalidImage("invalid verified image length or SHA-256")
 
     status, tracks, identity = snapshot
-    if (not isinstance(expected_binding, dict) or not isinstance(identity, str)
-            or sha256(identity.encode("utf-8")).hexdigest() != expected_binding.get("identity_sha256")
-            or status.get("drive") != expected_binding.get("drive") or status.get("medium") != expected_binding.get("medium")):
-        raise ReadbackError("DISC_CHANGED", "The drive or disc does not match the CD-01 plan.")
+    disc_id = expected_binding.get("identity_sha256")
+    if status.get("drive") != expected_binding["drive"] or status.get("medium") != expected_binding["medium"]:
+        raise ReadbackError("DISC_CHANGED", "The drive or medium does not match the approved plan.")
+    if expected_binding["session"] and (not isinstance(identity, str) or sha256(identity.encode("utf-8")).hexdigest() != disc_id):
+        raise ReadbackError("DISC_CHANGED", "The drive or disc does not match the approved plan.")
     current = binding(snapshot)
     recorded = [track for track in tracks if not track.blank]
-    prior_layout = expected_binding.get("tracks")
-    if (len(recorded) != 2 or not isinstance(prior_layout, list) or len(prior_layout) != 2
-            or any(not isinstance(track, dict) for track in prior_layout)
-            or [asdict(recorded[0])] != [track for track in prior_layout if track.get("blank") is False]):
+    previous, latest = recorded[:-1], recorded[-1]
+    prior_layout = expected_binding.get("tracks", [])
+    if (any(not isinstance(track, dict) for track in prior_layout)
+            or [asdict(track) for track in previous] != [track for track in prior_layout if track.get("blank") is False]):
         raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "Expected one new track with the original track unchanged.")
 
-    previous, latest = recorded
-    target = expected_binding.get("next_lba")
-    planned_addresses = [track.get("next_lba") for track in prior_layout if track.get("blank") is True]
-    if (previous.number != 1 or previous.session != 1 or previous.start != 0 or previous.damaged
-            or previous.mode not in CD_DATA_PAYLOAD or expected_binding.get("session") != previous.session
-            or type(target) is not int or planned_addresses != [target]
-            or latest.session != previous.session + 1 or latest.number != previous.number + 1
-            or latest.start != target or latest.start < previous.start + previous.blocks
-            or latest.mode not in CD_DATA_PAYLOAD or latest.damaged or latest.blocks < image_blocks):
+    prior_number = previous[-1].number if previous else 0
+    if (latest.session != expected_binding["session"] + 1 or latest.number != prior_number + 1
+            or latest.start != expected_binding["next_lba"]
+            or latest.mode not in CD_DATA_PAYLOAD or latest.blocks < image_blocks):
         raise ReadbackError("SESSION_GEOMETRY_MISMATCH", "The new session does not match the planned track geometry.")
 
     digest = sha256()
@@ -175,15 +169,10 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256):
         for lba in range(latest.start, latest.start + image_blocks):
             digest.update(decode(read_raw(lba), lba))
         if digest.hexdigest() != image_sha256:
-            raise InvalidImage("the recorded CD-01 image SHA-256 differs from the verified image")
-        try:
-            _, entries, _ = capture_session_metadata(
-                [previous, replace(latest, blocks=image_blocks)], read_raw,
-                source_session=latest.session, expected_files=None, added_name=None,
-            )
-        except InvalidImage:
-            raise InvalidImage("could not verify the latest CD-01 ISO9660 and Joliet metadata") from None
+            raise ReadbackError("READBACK_MISMATCH", "The recorded session differs from the approved image SHA-256.")
+        _, entries, _ = _capture([*previous, replace(latest, blocks=image_blocks)], latest.session, read_raw)
 
-    _verify_session_a(snapshot, previous)
+    if check_fixture:
+        _verify_session_a(snapshot, recorded[0])
     return {"session": latest.session, "next_lba": current["next_lba"], "free_blocks": current["free_blocks"],
             "files": sum(not entry.directory for entry in entries.values()), "image_sha256": image_sha256}

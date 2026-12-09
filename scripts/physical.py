@@ -13,14 +13,17 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic, sleep
 
-from append_image import build_append_image, build_initial_image, verify_append_image, verify_initial_image
+from append_image import (
+    build_append_image, build_initial_image, verify_append_image, verify_initial_files, verify_initial_image,
+)
 from cd_device import DiscStatusError, blank_cd, current_cd
 from cli_plan import (
     SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, payload_blocks,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
-from dedicated_cd import ReadbackError, binding, prepare_source, verify_first_written, verify_written
+from dedicated_cd import ReadbackError, binding, prepare_data_source, prepare_source, verify_written
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 from session_image import APPEND_VOLUME_ID
@@ -30,18 +33,25 @@ from sessions import SESSIONS, make_source
 IMAGE_NAME = "session.iso"
 PLAN_KIND = "dedicated-cd-r"
 FIRST_PLAN_KIND = "blank-test-cd-r"
+DATA_PLAN_KIND = "data-cd-r"
+FIRST_DATA_PLAN_KIND = "blank-data-cd-r"
+FIRST_KINDS = (FIRST_PLAN_KIND, FIRST_DATA_PLAN_KIND)
+PLAN_KINDS = (*FIRST_KINDS, PLAN_KIND, DATA_PLAN_KIND)
 FIRST_VOLUME_ID = "SAMEDISC_A"
 MEDIA_SETTLING = {"BLANK_DISC", "DEVICE_BUSY", "DEVICE_UNAVAILABLE", "NO_DISC", "NO_DRIVE", "UNRECOGNIZED_DISC"}
+READBACK_GRACE_SECONDS = 20
 
 
-def _verify_source(snapshot):
+def _verify_source(snapshot, *, fixture):
     try:
-        return prepare_source(snapshot)
+        return prepare_source(snapshot) if fixture else prepare_data_source(snapshot)
     except DiscStatusError:
         raise
     except ReadbackError as error:
         raise DiscStatusError("DISC_READ_FAILED", "The drive could not read the source disc.") from error
     except InvalidImage as error:
+        if not fixture:
+            raise CliError("UNVERIFIED_DATA_DISC", "The existing CD-R data could not be safely imported.") from error
         raise CliError("UNVERIFIED_TEST_DISC", "Use a dedicated open CD-R with the known SameDisc session A fixture.") from error
 
 
@@ -88,16 +98,19 @@ def _budget(image, blocks, source, disc):
 
 def _summary(plan_path, plan):
     disc = plan["disc"]
-    first = plan["kind"] == FIRST_PLAN_KIND
+    kind = plan["kind"]
+    first = kind in FIRST_KINDS
+    labels = {FIRST_PLAN_KIND: "Blank CD-R for SameDisc session A", PLAN_KIND: "SameDisc session A test fixture",
+              FIRST_DATA_PLAN_KIND: "Blank CD-R", DATA_PLAN_KIND: "Open data CD-R"}
     return {"status": "ready", "plan_path": str(plan_path), "plan_id": plan["plan_id"],
             "drive": disc["drive"]["model"], "device": disc["device"], "medium": disc["medium"],
-            "disc": "Blank CD-R for SameDisc session A" if first else "SameDisc session A test fixture",
+            "disc": labels[kind],
             "source_session": disc["session"],
             "target_session": disc["session"] + 1, "target_lba": disc["next_lba"],
             "free_blocks": disc["free_blocks"], "budget_blocks": plan["budget_blocks"],
             "image_blocks": plan["image_blocks"], "image_sha256": plan["image_sha256"],
-            "new_files": len(SESSIONS[0]) if first else len(plan["files"]), "keep_open": True,
-            "volume_label": FIRST_VOLUME_ID if first else APPEND_VOLUME_ID}
+            "new_files": len(SESSIONS[0]) if kind == FIRST_PLAN_KIND else len(plan["files"]),
+            "keep_open": True, "volume_label": FIRST_VOLUME_ID if kind == FIRST_PLAN_KIND else APPEND_VOLUME_ID}
 
 
 def _application_root():
@@ -107,9 +120,10 @@ def _application_root():
     return root
 
 
-def prepare_plan(paths):
-    snapshot = current_cd()
-    source, metadata, previous, ranges = _verify_source(snapshot)
+def prepare_plan(paths, *, snapshot=None, fixture=True):
+    if snapshot is None:
+        snapshot = current_cd()
+    source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
     files, directories = input_manifest(inputs, previous)
@@ -121,7 +135,8 @@ def prepare_plan(paths):
                                             _inputs(files), set(directories))
         budget = _budget(image, blocks, source, disc)
         _require_same_disc(disc)
-        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name, "kind": PLAN_KIND,
+        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
+                "kind": PLAN_KIND if fixture else DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
         plan["plan_id"] = plan_digest(plan)
@@ -133,20 +148,28 @@ def prepare_plan(paths):
         raise
 
 
-def prepare_first_plan():
+def prepare_first_plan(paths=None):
     disc = blank_cd()
+    inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
+    files, directories = ({}, []) if paths is None else input_manifest(inputs, {})
+    if paths is not None:
+        ensure_space(_with_session_overhead(payload_blocks(files), None, 0), disc["free_blocks"])
     workspace = Path(mkdtemp(dir=_application_root(), prefix="cd-r-"))
     try:
         image = workspace / IMAGE_NAME
-        with TemporaryDirectory(dir=workspace) as staging:
-            source = Path(staging) / "fixture-source"
-            make_source(source, SESSIONS[0])
-            additions = {path: (source / path, sha256(data).hexdigest()) for path, data in SESSIONS[0].items()}
-            blocks, digest = build_initial_image(image, additions, set(), volume_id=FIRST_VOLUME_ID)
+        if paths is None:
+            with TemporaryDirectory(dir=workspace) as staging:
+                source = Path(staging) / "fixture-source"
+                make_source(source, SESSIONS[0])
+                additions = {path: (source / path, sha256(data).hexdigest()) for path, data in SESSIONS[0].items()}
+                blocks, digest = build_initial_image(image, additions, set(), volume_id=FIRST_VOLUME_ID)
+        else:
+            blocks, digest = build_initial_image(image, _inputs(files), set(directories), volume_id=APPEND_VOLUME_ID)
         budget = _budget(image, blocks, None, disc)
         _require_same_disc(disc)
-        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name, "kind": FIRST_PLAN_KIND,
-                "disc": disc, "inputs": [], "files": {}, "directories": [], "budget_blocks": budget,
+        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
+                "kind": FIRST_PLAN_KIND if paths is None else FIRST_DATA_PLAN_KIND,
+                "disc": disc, "inputs": inputs, "files": files, "directories": directories, "budget_blocks": budget,
                 "image_blocks": blocks, "image_sha256": digest}
         plan["plan_id"] = plan_digest(plan)
         path = workspace / "ready.json"
@@ -157,10 +180,33 @@ def prepare_first_plan():
         raise
 
 
+def burn_selected(paths, confirm):
+    try:
+        snapshot = current_cd()
+    except DiscStatusError as error:
+        if error.reason != "BLANK_DISC":
+            raise
+        prepared = prepare_first_plan(paths)
+    else:
+        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False)
+
+    path = Path(prepared["plan_path"])
+    result = append_once(path, confirm)
+    # macOS can briefly report busy or no media while the written disc is being rediscovered.
+    deadline = monotonic() + READBACK_GRACE_SECONDS
+    try:
+        while result["status"] == "awaiting_readback" and monotonic() < deadline:
+            sleep(2)
+            result = verify_plan(path)
+    except KeyboardInterrupt:
+        return {**result, "reason": "READBACK_INTERRUPTED"}
+    return result
+
+
 def _load_ready(path):
     plan = read_private_json(path)
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
-            or plan.get("kind") not in (PLAN_KIND, FIRST_PLAN_KIND) or plan.get("workspace_id") != path.parent.name
+            or plan.get("kind") not in PLAN_KINDS or plan.get("workspace_id") != path.parent.name
             or not isinstance(plan.get("disc"), dict) or not isinstance(plan.get("files"), dict)
             or not isinstance(plan.get("directories"), list) or not isinstance(plan.get("inputs"), list)
             or any(not isinstance(item, str) or "\0" in item or not os.path.isabs(item)
@@ -177,15 +223,18 @@ def _load_ready(path):
             or type(disc.get("free_blocks")) is not int or disc["free_blocks"] <= 0
             or type(disc.get("next_lba")) is not int):
         raise CliError("INVALID_PLAN", "The plan does not contain a valid dedicated CD-R snapshot.")
-    if plan["kind"] == FIRST_PLAN_KIND:
+    if plan["kind"] in FIRST_KINDS:
         insertion = disc.get("insertion_sha256")
         if (disc["session"] != 0 or disc["next_lba"] != 0 or not isinstance(insertion, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", insertion)
-                or plan["inputs"] or plan["files"] or plan["directories"]):
+                or not re.fullmatch(r"[a-f0-9]{64}", insertion)):
             raise CliError("INVALID_PLAN", "The plan does not match a blank test CD-R.")
-    elif (disc["session"] != 1 or disc["next_lba"] <= 0 or not plan["inputs"]
+        if plan["kind"] == FIRST_PLAN_KIND and (plan["inputs"] or plan["files"] or plan["directories"]):
+            raise CliError("INVALID_PLAN", "The built-in session plan must use its original test files.")
+    elif (disc["session"] < 1 or (plan["kind"] == PLAN_KIND and disc["session"] != 1) or disc["next_lba"] <= 0
           or not isinstance(disc.get("tracks"), list) or not isinstance(disc.get("identity_sha256"), str)):
         raise CliError("INVALID_PLAN", "The plan does not match a recorded test CD-R.")
+    if plan["kind"] != FIRST_PLAN_KIND and (not plan["inputs"] or not (plan["files"] or plan["directories"])):
+        raise CliError("INVALID_PLAN", "The plan contains no selected files or directories.")
     return plan
 
 
@@ -198,20 +247,23 @@ def _check_ready(plan_path, plan):
     expected = (plan["image_blocks"], plan["image_sha256"])
     if file_state(image, private=True) != (expected[0] * BLOCK, expected[1]):
         raise CliError("IMAGE_MISMATCH", "The approved image changed after verification.")
+    source, previous, ranges = None, {}, []
+    if plan["kind"] not in FIRST_KINDS:
+        source, _, previous, ranges = _verify_source(snapshot, fixture=plan["kind"] == PLAN_KIND)
     if plan["kind"] == FIRST_PLAN_KIND:
-        if verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID) != expected:
-            raise CliError("IMAGE_MISMATCH", "The first-session image differs from the approved fixture.")
-        if _budget(image, expected[0], None, disc) != plan["budget_blocks"]:
-            raise CliError("PLAN_CHANGED", "The calculated session budget changed after verification.")
-        return image
-    source, _, previous, ranges = _verify_source(snapshot)
-    try:
-        files, directories = input_manifest(plan["inputs"], previous)
-    except (CliError, JolietNameError, OSError) as error:
-        raise CliError("INPUT_CHANGED", "One of the selected inputs changed after verification.") from error
-    if files != plan["files"] or directories != plan["directories"]:
-        raise CliError("INPUT_CHANGED", "The selected inputs changed after verification.")
-    if verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories)) != expected:
+        verified = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
+    else:
+        try:
+            files, directories = input_manifest(plan["inputs"], previous)
+        except (CliError, JolietNameError, OSError) as error:
+            raise CliError("INPUT_CHANGED", "One of the selected inputs changed after verification.") from error
+        if files != plan["files"] or directories != plan["directories"]:
+            raise CliError("INPUT_CHANGED", "The selected inputs changed after verification.")
+        if source is None:
+            verified = verify_initial_files(image, _inputs(files), set(directories), APPEND_VOLUME_ID)
+        else:
+            verified = verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories))
+    if verified != expected:
         raise CliError("IMAGE_MISMATCH", "The image does not match the approved directory and hash.")
     if _budget(image, expected[0], source, disc) != plan["budget_blocks"]:
         raise CliError("PLAN_CHANGED", "The calculated session budget changed after verification.")
@@ -301,7 +353,7 @@ def append_once(plan_path, confirm):
         image = _check_ready(plan_path, plan)
         disc = plan["disc"]
         _ensure_one_usb_drive(disc)
-        if plan["kind"] == PLAN_KIND:
+        if plan["kind"] not in FIRST_KINDS:
             try:
                 subprocess.run(["/usr/sbin/diskutil", "unmountDisk", "/dev/" + disc["device"]],
                                capture_output=True, check=True, timeout=30)
@@ -356,8 +408,8 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
-        verify_session = verify_first_written if plan["kind"] == FIRST_PLAN_KIND else verify_written
-        checked = verify_session(snapshot, expected, plan["image_blocks"], plan["image_sha256"])
+        checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
+                                 check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND))
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else

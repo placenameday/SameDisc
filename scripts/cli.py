@@ -20,6 +20,7 @@ from joliet_names import JolietNameError
 
 
 VERSION = "0.1.0-alpha.1"
+COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify"}
 
 HINTS = {
     "NO_DRIVE": "Connect one USB optical drive to this Mac and run inspect again.",
@@ -43,6 +44,7 @@ HINTS = {
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
     "UNVERIFIED_TEST_DISC": "Use the dedicated test CD-R containing the built-in session A files.",
+    "UNVERIFIED_DATA_DISC": "Use inspect --history to check the disc before creating another write plan.",
 }
 
 
@@ -52,9 +54,12 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments():
-    parser = Parser(prog="samedisc", description="Inspect CD-R sessions, build append images and verify dedicated test discs.")
+    parser = Parser(prog="samedisc", usage="%(prog)s PATH ... | %(prog)s COMMAND ...",
+                    description="Write files to a CD-R after confirmation and keep it open for another session.")
     parser.add_argument("--version", action="version", version=f"SameDisc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    burn = subparsers.add_parser("burn", help="Write the selected files (the default when given paths)")
+    burn.add_argument("paths", nargs="+", metavar="PATH")
     inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R or a synthetic source")
     inspect_modes = inspect.add_mutually_exclusive_group()
     inspect_modes.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
@@ -71,7 +76,7 @@ def arguments():
     append.add_argument("--plan", type=Path, required=True)
     verify = subparsers.add_parser("verify", help="Read back a dedicated disc after an append attempt")
     verify.add_argument("--plan", type=Path, required=True)
-    for command in (inspect, plan, build, append, verify):
+    for command in (burn, inspect, plan, build, append, verify):
         command.add_argument("--json", action="store_true", help="Print one versioned JSON result")
     return parser
 
@@ -159,15 +164,20 @@ def emit_dedicated_summary(summary, stream):
     session = (f"Session {summary['source_session']} → {summary['target_session']}" if summary['source_session']
                else "First session")
     print(f"{session} · LBA {summary['target_lba']} · keep open", file=stream)
+    print(f"New files {summary['new_files']}", file=stream)
     print(f"Prepared {summary['image_blocks']} blocks, budget {summary['budget_blocks']} of "
           f"{summary['free_blocks']} free blocks · volume {summary['volume_label']}", file=stream)
     print(f"SHA-256 {summary['image_sha256']}", file=stream)
     print(f"Plan {summary['plan_path']}", file=stream)
 
 
-def confirm_write(summary):
+def require_confirmation_terminal():
     if not sys.stdin.isatty():
-        raise CliError("CONFIRMATION_REQUIRED", "Run append in a terminal to approve the exact write plan.")
+        raise CliError("CONFIRMATION_REQUIRED", "Run SameDisc in a terminal to approve the exact write plan.")
+
+
+def confirm_write(summary):
+    require_confirmation_terminal()
     emit_dedicated_summary(summary, sys.stderr)
     action = "APPEND" if summary["source_session"] else "WRITE"
     token = f"{action} {summary['plan_id'][:12]}"
@@ -178,9 +188,15 @@ def confirm_write(summary):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     json_output = "--json" in argv[:argv.index("--")] if "--" in argv else "--json" in argv
+    if argv and argv[0] not in COMMANDS and argv[0] not in ("--help", "-h", "--version"):
+        argv = ["burn", *argv]
     try:
         args = arguments().parse_args(argv)
-        if args.command == "inspect":
+        if args.command == "burn":
+            from physical import burn_selected
+            require_confirmation_terminal()
+            result = burn_selected(args.paths, confirm_write)
+        elif args.command == "inspect":
             result = inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
         elif args.command == "plan":
             if args.blank_test_disc:

@@ -14,7 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from offline_sessions import BLOCK
+from offline_sessions import BLOCK, append_image, read_image
 import cli
 from cd_device import DiscStatusError, Track
 from cli_plan import CliError
@@ -206,6 +206,7 @@ def test_interrupt(work):
 
     def command(args, **kwargs):
         assert args[0] == "/usr/bin/drutil" and kwargs["start_new_session"] is True
+        assert "-appendable" in args and "-noerase" in args
         assert kwargs["stdin"] == subprocess.DEVNULL and "timeout" not in kwargs
         script = "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); print('done')"
         fd, = kwargs["pass_fds"]
@@ -318,6 +319,96 @@ def test_failed_media(work):
     print("PASS known unsafe media rejected before sector reads and terminal readback status distinguished")
 
 
+def test_default_burn(work):
+    drive = FileDrive(work, "nero")
+    drive_info = drive.snapshot()[0]["drive"]
+    blank = {"drive": drive_info, "device": drive.device, "medium": "CD-R", "session": 0, "next_lba": 0,
+             "free_blocks": FREE_BLOCKS, "insertion_sha256": "a" * 64}
+    first = work / "首刻.txt"
+    extra = work / "续刻.txt"
+    first.write_bytes(b"user-selected first file\n")
+    extra.write_bytes(b"user-selected later file\n")
+    real_run = subprocess.run
+
+    def command(args, **kwargs):
+        if args[0] == "xorriso":
+            assert all(not str(argument).startswith(("/dev/", "stdio:/dev/")) for argument in args)
+            return real_run(args, **kwargs)
+        if args[:3] == ["/usr/bin/drutil", "size", "-nodrive"]:
+            blocks = Path(args[3]).stat().st_size // BLOCK
+            return subprocess.CompletedProcess(args, 0, f"Blocks needed: {blocks}\n".encode(), b"")
+        assert drive.writes == 1 and args == ["/usr/sbin/diskutil", "unmountDisk", "/dev/disk4"], args
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    def snapshot():
+        if drive.writes == 0:
+            raise DiscStatusError("BLANK_DISC", "The test disc is blank.")
+        return drive.snapshot()
+
+    def identify_blank():
+        assert drive.writes == 0
+        return blank.copy()
+
+    def write(image, lock_fd):
+        if drive.writes:
+            return drive.write(image, lock_fd)
+        drive.source = image.read_bytes()
+        drive.base = replace(drive.base, blocks=len(drive.source) // BLOCK)
+        drive.writes = 1
+        drive.ejected = True
+        return subprocess.CompletedProcess("mock first write", 0)
+
+    def approve(summary):
+        assert summary["keep_open"] and summary["new_files"] == 1
+        assert summary["source_session"] == drive.writes
+        assert summary["target_session"] == drive.writes + 1
+        return True
+
+    def burn(path, expected):
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main([str(path), "--json"]) == 0
+        result = json.loads(stdout.getvalue())
+        assert result["status"] == expected, result
+        return result
+
+    with (mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("physical.blank_cd", side_effect=identify_blank),
+          mock.patch("physical.current_cd", side_effect=snapshot),
+          mock.patch("dedicated_cd.current_cd", side_effect=snapshot),
+          mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
+          mock.patch("physical._burn_image", side_effect=write),
+          mock.patch("physical.subprocess.run", side_effect=command),
+          mock.patch("physical.subprocess.check_output", return_value=b"1  vendor Test Optical Drive  1 USB Unsupported\n"),
+          mock.patch("physical.sleep", side_effect=lambda _: setattr(drive, "ejected", False)) as settle,
+          mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True))):
+        with mock.patch("cli.confirm_write", return_value=False):
+            burn(first, "cancelled")
+        assert drive.writes == 0
+
+        def change_input(_):
+            first.write_bytes(b"changed after reviewing the plan\n")
+            return True
+
+        with mock.patch("cli.confirm_write", side_effect=change_input), redirect_stdout(StringIO()) as stdout:
+            assert cli.main([str(first), "--json"]) == 1
+        assert json.loads(stdout.getvalue())["reason"] == "INPUT_CHANGED" and drive.writes == 0
+        first.write_bytes(b"user-selected first file\n")
+        with mock.patch("cli.confirm_write", side_effect=approve):
+            written = burn(first, "verified")
+            assert written["session"] == 1 and written["files"] == 1
+            written = burn(extra, "verified")
+            assert written["session"] == 2 and written["files"] == 2
+    assert drive.writes == 2 and settle.call_count == 2
+    combined = work / "combined.iso"
+    combined.write_bytes(drive.source)
+    added = work / "second.iso"
+    added.write_bytes(drive.appended)
+    ranges = append_image(combined, added, NEXT_LBA, [(0, drive.base.blocks)])
+    files, _ = read_image(combined, NEXT_LBA, ranges)
+    assert files.keys() == {first.name, extra.name}
+    print("PASS default path command: cancel, first write, append, keep-open and automatic readback")
+
+
 if __name__ == "__main__":
     for selected in ("nero", "windows"):
         with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
@@ -337,3 +428,5 @@ if __name__ == "__main__":
         test_first_session(Path(folder))
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
         test_failed_media(Path(folder))
+    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+        test_default_burn(Path(folder))
