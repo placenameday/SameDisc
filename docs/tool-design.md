@@ -2,7 +2,7 @@
 
 首版做一个名为 `samedisc` 的轻量 CLI。日常续刻只需要一条主命令。诊断、镜像生成和写后核对也可以分别运行。后续的原生 SwiftUI 单窗口应用复用同一套核心和确认流程。
 
-当前可运行 `./samedisc inspect [--fixture nero|windows]`、`./samedisc plan --fixture nero|windows <路径…>` 和 `./samedisc build --plan <计划>`。空白专用盘的首刻使用 `plan --blank-test-disc`，已有内置 A 数据的专用盘使用 `plan --test-disc <路径…>`。两个入口都会生成待确认的已验证镜像，随后使用 `append --plan` 和 `verify --plan`。下表中的单命令 `append <路径…>` 留待评估。
+当前可运行 `./samedisc inspect [--fixture nero|windows]`、`./samedisc plan --fixture nero|windows <路径…>` 和 `./samedisc build --plan <计划>`。`plan --initial-image <路径…>` 可用选定文件生成从 LBA 0 开始的离线镜像，构建前复核输入，构建后再核对两套目录和文件哈希。空白专用盘的首刻使用 `plan --blank-test-disc`，已有内置 A 数据的专用盘使用 `plan --test-disc <路径…>`。这两个实盘入口会生成待确认的已验证镜像，随后使用 `append --plan` 和 `verify --plan`。下表中的单命令 `append <路径…>` 留待评估。
 
 ## 首版范围
 

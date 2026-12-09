@@ -19,7 +19,18 @@ plan_path=$(TMPDIR="$preview_dir" ./samedisc plan --fixture nero "$preview_dir/n
 ./samedisc build --plan "$plan_path" --json
 ```
 
-`inspect` 默认只读检查当前光盘，也可以选用 `nero` 或 `windows` 夹具。`plan` 和 `build` 使用显式选择的合成来源，需要 PATH 中的 `xorriso`。输出的计划和 `session.iso` 位于本机私有临时目录。`--json` 输出包含版本号、操作状态及原因码，供后续 UI 使用。
+`inspect` 默认只读检查当前光盘，也可以选用 `nero` 或 `windows` 夹具。上面的续刻镜像示例使用合成来源，需要 PATH 中的 `xorriso`。输出的计划和 `session.iso` 位于本机私有临时目录。`--json` 输出包含版本号、操作状态及原因码，供后续 UI 使用。
+
+## 从本机文件生成首段镜像
+
+将要收录的文件和目录传给 `plan --initial-image`，再用显示的计划路径构建镜像。
+
+```sh
+./samedisc plan --initial-image ./资料 ./说明.txt
+./samedisc build --plan "$PLAN_PATH"
+```
+
+`PLAN_PATH` 为第一条命令显示的计划路径。输出为可在 macOS 挂载的 `session.iso`，包含 ISO9660 和 Joliet 目录。构建会核对原名、目录和每个文件的 SHA-256，保留空目录和零字节文件。这个计划只生成本机镜像。
 
 ## 专用 CD-R 验收
 

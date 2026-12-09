@@ -94,6 +94,17 @@ def _write_metadata_source(source_map, metadata, source):
                 break
 
 
+def write_initial_iso(output, directory, volume_id):
+    """Generate a first-session ISO9660/Joliet image from a local staging directory."""
+    command = ["xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
+               "-as", "mkisofs", "-J", "--norock", "-V", volume_id,
+               "-o", str(output), str(directory)]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode:
+        raise InvalidImage(f"xorriso could not build the first-session image (exit {result.returncode})")
+    output.chmod(0o600)
+
+
 def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volume_id):
     command = [
         "xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",

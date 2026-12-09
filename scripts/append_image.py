@@ -1,4 +1,4 @@
-"""Build a verified, file-backed SameDisc append image."""
+"""Build verified, file-backed SameDisc session images."""
 
 from functools import lru_cache
 from hashlib import sha256
@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 from iso9660 import BLOCK, InvalidImage, descriptors, hash_entry
 from joliet_names import validate_names
 from session_image import (
-    APPEND_VOLUME_ID, _run_xorriso, _write_metadata_source, payload_extents, read_trees, validate_range, verified_digest,
+    APPEND_VOLUME_ID, _run_xorriso, _write_metadata_source, payload_extents, read_trees, validate_range,
+    verified_digest, write_initial_iso,
 )
 
 
@@ -84,9 +85,18 @@ def _verify_append(image, start, previous, old_ranges, additions, expected, volu
 
 def verify_initial_image(image, files, volume_id):
     additions = {path: (None, sha256(data).hexdigest()) for path, data in files.items()}
-    expected = dict.fromkeys(_mapped_directories(additions, set()), True)
-    expected.update(dict.fromkeys(additions, False))
+    _, expected = _initial_layout(additions, set())
     return _verify_append(image, 0, {}, [], additions, expected, volume_id)
+
+
+def _initial_layout(additions, directories):
+    mapped = _mapped_directories(additions, directories)
+    if additions.keys() & mapped:
+        raise InvalidImage("initial image paths conflict with mapped directories")
+    expected = dict.fromkeys(mapped, True)
+    expected.update(dict.fromkeys(additions, False))
+    validate_names(expected)
+    return mapped, expected
 
 
 def _append_layout(next_lba, previous, old_ranges, additions, directories):
@@ -109,24 +119,49 @@ def verify_append_image(image, next_lba, previous, old_ranges, additions, direct
     return _verify_append(image, next_lba, previous, old_ranges, additions, expected)
 
 
-def build_append_image(output, metadata, source, next_lba, previous, old_ranges, additions, directories):
-    """Publish a verified image at an unused path and return its block count and SHA-256."""
+def _unused_output(output):
     output = output.parent.resolve() / output.name
     if output.is_relative_to(Path("/dev")):
-        raise InvalidImage("append image output must be a local file outside /dev")
+        raise InvalidImage("image output must be a local file outside /dev")
     if os.path.lexists(output):
-        raise FileExistsError(f"append image output already exists: {output}")
+        raise FileExistsError(f"image output already exists: {output}")
+    return output
+
+
+def _stage_additions(staging, additions, directories):
+    staging.mkdir()
+    for path in sorted(directories):
+        (staging / path).mkdir()
+    for path, (source, expected_hash) in additions.items():
+        _copy_staged(source, staging / path, expected_hash)
+
+
+def build_initial_image(output, additions, directories):
+    """Publish a verified standalone image at an unused local path."""
+    output = _unused_output(output)
+    mapped, expected = _initial_layout(additions, directories)
+    with TemporaryDirectory(dir=output.parent, prefix=".initial-image-") as temporary:
+        work = Path(temporary)
+        staging = work / "files"
+        image = work / "initial.iso"
+        _stage_additions(staging, additions, mapped)
+        write_initial_iso(image, staging, APPEND_VOLUME_ID)
+        result = _verify_append(image, 0, {}, [], additions, expected)
+        # Publishing only the verified inode also rejects concurrent builds to the same path.
+        os.link(image, output)
+    return result
+
+
+def build_append_image(output, metadata, source, next_lba, previous, old_ranges, additions, directories):
+    """Publish a verified image at an unused path and return its block count and SHA-256."""
+    output = _unused_output(output)
     mapped, expected = _append_layout(next_lba, previous, old_ranges, additions, directories)
     descriptors(metadata.__getitem__, source.start, data_only=True)
 
     with TemporaryDirectory(dir=output.parent, prefix=".append-image-") as temporary:
         work = Path(temporary)
         staging = work / "files"
-        staging.mkdir()
-        for path in sorted(mapped):
-            (staging / path).mkdir()
-        for path, (staged, expected_hash) in additions.items():
-            _copy_staged(staged, staging / path, expected_hash)
+        _stage_additions(staging, additions, mapped)
 
         metadata_source = work / "metadata.iso"
         image = work / "append.iso"

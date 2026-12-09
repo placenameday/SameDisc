@@ -1,4 +1,4 @@
-"""Create and build private, file-backed preview plans."""
+"""Create and build private, file-backed image plans."""
 
 from hashlib import file_digest, sha256
 import json
@@ -15,6 +15,7 @@ from session_image import APPEND_VOLUME_ID
 
 
 SCHEMA_VERSION = 1
+INITIAL_IMAGE = "initial-image"
 SESSION_OVERHEAD = 12008
 DIRECTORY_ESTIMATE = 512
 MODE_NAMES = {1: "Mode 1", 2: "Mode 2 XA Form 1"}
@@ -118,12 +119,16 @@ def read_private_json(path):
 def load_plan(path):
     plan = read_private_json(path)
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != SCHEMA_VERSION
-            or plan.get("workspace_id") != path.parent.name or not isinstance(plan.get("fixture"), str)
-            or plan["fixture"] not in FIXTURES or not isinstance(plan.get("inputs"), list)
-            or not isinstance(plan.get("source_sha256"), str)
+            or plan.get("workspace_id") != path.parent.name or not isinstance(plan.get("inputs"), list)
             or not plan["inputs"] or any(not isinstance(value, str) or "\0" in value or not os.path.isabs(value)
                                          for value in plan["inputs"])):
-        raise CliError("INVALID_PLAN", "The plan does not match the supported synthetic format.")
+        raise CliError("INVALID_PLAN", "The plan does not match a supported offline image format.")
+    if plan.get("kind") == INITIAL_IMAGE:
+        if "fixture" in plan or "source_sha256" in plan:
+            raise CliError("INVALID_PLAN", "A first-session image plan must start from an empty directory tree.")
+    elif (plan.get("kind") is not None or not isinstance(plan.get("fixture"), str)
+          or plan["fixture"] not in FIXTURES or not isinstance(plan.get("source_sha256"), str)):
+        raise CliError("INVALID_PLAN", "The append plan does not match a supported synthetic source.")
     if plan.get("plan_id") != plan_digest(plan):
         raise CliError("PLAN_CHANGED", "The plan contents changed. Create a new plan.")
     return plan
@@ -173,32 +178,70 @@ def create_plan(fixture, paths):
         raise
 
 
-def build_plan(plan_path):
-    from append_image import build_append_image
-
-    plan = load_plan(plan_path)
-    if plan.get("volume_label") != APPEND_VOLUME_ID:
-        raise CliError("INVALID_PLAN", "The planned synthetic volume label is unsupported.")
-    workspace = plan_path.parent
-    image = workspace / "fixture.iso"
+def create_initial_plan(paths):
+    paths = [os.path.abspath(path) for path in paths]
+    files, directories = input_manifest(paths, {})
+    workspace = Path(mkdtemp(prefix="samedisc-"))
     try:
-        source, metadata, original, ranges = read_disc(image, plan["fixture"], expected_sha256=plan["source_sha256"])
-    except (FixtureChanged, OSError) as error:
-        raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.") from error
+        plan_path = workspace / "plan.json"
+        plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name, "kind": INITIAL_IMAGE,
+                "volume_label": APPEND_VOLUME_ID, "inputs": paths, "files": files, "directories": directories}
+        plan["plan_id"] = plan_digest(plan)
+        write_plan(plan_path, plan)
+        return {"status": "planned", "kind": INITIAL_IMAGE, "plan_id": plan["plan_id"],
+                "plan_path": str(plan_path), "target_lba": 0, "new_files": len(files),
+                "new_directories": len(directories), "volume_label": plan["volume_label"]}
+    except BaseException:
+        shutil.rmtree(workspace)
+        raise
+
+
+def _planned_additions(plan, original):
     try:
         files, directories = input_manifest(plan["inputs"], original)
     except (CliError, JolietNameError, OSError) as error:
         raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
     if files != plan.get("files") or directories != plan.get("directories"):
         raise CliError("INPUT_CHANGED", "The selected files or directories changed. Create a new plan.")
+    return {target: (Path(file["path"]), file["sha256"]) for target, file in files.items()}, set(directories)
+
+
+def _build_initial_plan(plan_path, plan):
+    from append_image import build_initial_image
+
+    additions, directories = _planned_additions(plan, {})
+    output = plan_path.parent / "session.iso"
+    try:
+        blocks, digest = build_initial_image(output, additions, directories)
+    except FileExistsError as error:
+        raise CliError("OUTPUT_EXISTS", "This plan already has an output image. Create a new plan to build again.") from error
+    return {"status": "verified", "kind": INITIAL_IMAGE, "plan_id": plan["plan_id"], "plan_path": str(plan_path),
+            "image_path": str(output), "target_lba": 0, "image_sha256": digest, "image_blocks": blocks,
+            "volume_label": plan["volume_label"]}
+
+
+def build_plan(plan_path):
+    from append_image import build_append_image
+
+    plan = load_plan(plan_path)
+    if plan.get("volume_label") != APPEND_VOLUME_ID:
+        raise CliError("INVALID_PLAN", "The planned volume label is unsupported.")
+    if plan.get("kind") == INITIAL_IMAGE:
+        return _build_initial_plan(plan_path, plan)
+    workspace = plan_path.parent
+    image = workspace / "fixture.iso"
+    try:
+        source, metadata, original, ranges = read_disc(image, plan["fixture"], expected_sha256=plan["source_sha256"])
+    except (FixtureChanged, OSError) as error:
+        raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.") from error
+    additions, directories = _planned_additions(plan, original)
     output = workspace / "session.iso"
     if os.path.lexists(output):
         raise CliError("OUTPUT_EXISTS", "This plan already has an output image. Create a new plan to build again.")
-    additions = {target: (Path(file["path"]), file["sha256"]) for target, file in files.items()}
     with TemporaryDirectory(dir=workspace, prefix=".build-") as temporary:
         staged = Path(temporary) / "session.iso"
         blocks, digest = build_append_image(staged, metadata, source, NEXT_LBA, original, ranges,
-                                            additions, set(directories))
+                                            additions, directories)
         budget = blocks + SESSION_OVERHEAD
         ensure_space(budget, FREE_BLOCKS)
         try:
