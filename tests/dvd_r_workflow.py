@@ -134,19 +134,25 @@ def check_workflow(work):
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
           mock.patch("cli.confirm_write", approve)):
         assert run_cli("inspect", status_code=1, reason="BLANK_DISC")["medium"] == "DVD-R"
-        run_cli("plan", "--blank-test-disc", status_code=1, reason="EXPERIMENTAL_DVD_R")
-        run_cli("plan", "--fixture", "nero", "--experimental-dvd-r", third, status_code=2, reason="USAGE")
-        run_cli(third, status_code=1, reason="EXPERIMENTAL_DVD_R")
-        drive.medium = "CD-R"
-        run_cli("--experimental-dvd-r", third, status_code=1, reason="UNSUPPORTED_MEDIA")
+        drive.medium = "DVD+R"
+        run_cli(third, status_code=1, reason="UNSUPPORTED_MEDIA")
+        approve.assert_not_called()
         drive.medium = "DVD-R"
         drive.free_override = cd_device.DVD_R_CAPACITY * 2
-        run_cli("plan", "--blank-test-disc", "--experimental-dvd-r", status_code=1, reason="UNSUPPORTED_MEDIA")
+        run_cli("plan", "--blank-test-disc", status_code=1, reason="UNSUPPORTED_MEDIA")
         drive.free_override = None
-        run_cli("--experimental-dvd-r", large, status_code=1, reason="FILE_TOO_LARGE")
+        run_cli(large, status_code=1, reason="FILE_TOO_LARGE")
         assert not drive.raw_reads and not drive.write_hashes
 
-        first_plan = run_cli("plan", "--blank-test-disc", "--experimental-dvd-r")
+        approve.return_value = False
+        assert run_cli(third)["status"] == "cancelled"
+        approve.assert_called_once()
+        summary = approve.call_args.args[0]
+        assert summary["medium"] == "DVD-R" and summary["target_session"] == 1
+        assert "experimental" in summary["disc"] and summary["keep_open"]
+        assert not drive.write_hashes
+
+        first_plan = run_cli("plan", "--blank-test-disc")
         first_path = Path(first_plan["plan_path"])
         assert first_plan["target_lba"] == 0 and first_plan["keep_open"] and first_plan["new_files"] == 4
         assert first_plan["budget_blocks"] == 0xFF00 + 65_536
@@ -165,12 +171,12 @@ def check_workflow(work):
         assert not run_cli("inspect", reason="DISC_CLOSED")["appendable"]
         drive.closed = False
         drive.damaged = True
-        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="DAMAGED_TRACK")
+        run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="DAMAGED_TRACK")
         drive.damaged = False
         drive.free_override = 0
-        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="DISC_FULL")
+        run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="DISC_FULL")
         drive.free_override = 1000
-        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="INSUFFICIENT_SPACE")
+        run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="INSUFFICIENT_SPACE")
         drive.free_override = None
         drive.block_size = 2352
         run_cli("inspect", status_code=1, reason="UNRECOGNIZED_DISC")
@@ -192,13 +198,13 @@ def check_workflow(work):
             original = image.read(7)
             image.seek(bridge)
             image.write(b"\x00BEA01\x01")
-        run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir(), status_code=1, reason="UNSUPPORTED_FORMAT")
+        run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="UNSUPPORTED_FORMAT")
         with drive.disc.open("r+b") as image:
             image.seek(bridge)
             image.write(original)
         assert len(drive.write_hashes) == 1
 
-        plan = run_cli("plan", "--test-disc", "--experimental-dvd-r", *second.iterdir())
+        plan = run_cli("plan", "--test-disc", *second.iterdir())
         path = Path(plan["plan_path"])
         assert plan["target_lba"] == drive.addresses[1] and plan["target_session"] == 2
 
@@ -232,7 +238,7 @@ def check_workflow(work):
         expected = {**SESSIONS[0], **SESSIONS[1]}
         verify(second_files, dirs, expected, first_files, drive.ranges[-1])
 
-        result = run_cli("--experimental-dvd-r", third)
+        result = run_cli(third)
         assert result["status"] == "verified" and result["session"] == 3
         files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
         verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])
@@ -246,7 +252,7 @@ def check_workflow(work):
         drive.medium = "DVD-ROM"
         run_cli("inspect", status_code=1, reason="READ_ONLY_MEDIA")
     print("PASS DVD-R first write and two appends, exact image hashes, Chinese paths, file hashes and old extents")
-    print("PASS DVD-R opt-in, per-plan confirmation, insertion changes, UDF bridge, capacity, short read and media gates")
+    print("PASS automatic DVD-R selection, per-plan confirmation, insertion changes, UDF bridge, capacity, short read and media gates")
     for index, ((start, end), digest) in enumerate(zip(drive.ranges, drive.write_hashes), 1):
         print(f"Simulated session {index}, start LBA {start}, {end - start} image blocks, SHA-256 {digest}")
 

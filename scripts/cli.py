@@ -71,8 +71,6 @@ def arguments():
     sources.add_argument("--test-disc", action="store_true", help="Prepare a verified image for a dedicated session A disc")
     sources.add_argument("--blank-test-disc", action="store_true", help="Prepare session A for a blank test disc")
     plan.add_argument("paths", nargs="*", metavar="PATH")
-    for command in (burn, plan):
-        command.add_argument("--experimental-dvd-r", action="store_true", help="Use a dedicated single-layer DVD-R test disc")
     build = subparsers.add_parser("build", help="Generate and verify the planned offline append image")
     build.add_argument("--plan", type=Path, required=True)
     append = subparsers.add_parser("append", help="Confirm and attempt one physical write to a dedicated test disc")
@@ -198,22 +196,20 @@ def main(argv=None):
         if args.command == "burn":
             from physical import burn_selected
             require_confirmation_terminal()
-            result = burn_selected(args.paths, confirm_write, experimental_dvd_r=args.experimental_dvd_r)
+            result = burn_selected(args.paths, confirm_write)
         elif args.command == "inspect":
             result = inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
         elif args.command == "plan":
-            if args.fixture and args.experimental_dvd_r:
-                raise CliError("USAGE", "Use --experimental-dvd-r with a dedicated disc plan.")
             if args.blank_test_disc:
                 if args.paths:
                     raise CliError("USAGE", "The blank test-disc plan uses the built-in session A files.")
                 from physical import prepare_first_plan
-                result = prepare_first_plan(experimental_dvd_r=args.experimental_dvd_r)
+                result = prepare_first_plan()
             elif not args.paths:
                 raise CliError("USAGE", "Select at least one file or directory to append.")
             elif args.test_disc:
                 from physical import prepare_plan
-                result = prepare_plan(args.paths, experimental_dvd_r=args.experimental_dvd_r)
+                result = prepare_plan(args.paths)
             else:
                 result = create_plan(args.fixture, args.paths)
         elif args.command == "build":

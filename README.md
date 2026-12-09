@@ -12,7 +12,7 @@
 ./samedisc ./资料.pdf
 ```
 
-当前开发版本把文件路径作为默认刻录入口。空白 CD-R 执行首刻，已刻过且能安全导入的开放数据 CD-R 执行追加。SameDisc 自动准备和检查写入数据，显示摘要供你确认。默认保持盘可追加，写完自动尝试读回。这个入口已用模拟光驱验证，实体写入验收沿用专用测试盘规则。
+当前开发版本把文件路径作为默认刻录入口。SameDisc 自动识别 CD-R 和单层 DVD-R，根据盘面准备首刻或续刻，校验写入数据并显示摘要供你确认。默认保持盘可追加，写完自动尝试读回。这个入口已用模拟光驱验证，实体写入验收沿用专用测试盘规则。
 
 ```sh
 ./samedisc inspect
@@ -23,12 +23,12 @@
 
 ## 单层 DVD-R 实验支持
 
-开发版可以只读检查单层 DVD-R。刻录使用相同的文件路径入口，前面加 `--experimental-dvd-r`。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
+插入单层 DVD-R 后，直接输入 `./samedisc` 加一个空格，再把文件拖进终端。确认摘要会标明 DVD-R 刻录仍处于实验阶段。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
 
 分步测试时，可以先只准备第 1 段计划。
 
 ```sh
-./samedisc plan --blank-test-disc --experimental-dvd-r
+./samedisc plan --blank-test-disc
 ```
 
 ## 专用 CD-R 验收

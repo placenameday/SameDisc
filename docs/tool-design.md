@@ -7,7 +7,7 @@
 ## 首版范围
 
 - **首个目标介质**是已经写过、仍开放的 ISO9660/Joliet CD-R。兼容 Nero 和 Windows 资源管理器「使用 CD/DVD 播放器」写入的来源盘。按实际轨道格式选择 Mode 1 或 XA Form 1，保留中文名、目录层级和旧文件的数据地址。
-- **第一批开发**实现只读检查、追加预览和合成镜像生成。随后接入经授权的专用盘续刻与读回。单层 DVD-R 已有实验入口 `--experimental-dvd-r`，普通入口的开放取决于独立实盘结果。DVD+R、可擦写介质、Windows Live File System/UDF 和旧盘恢复单独验收。 [DVD-R 实盘步骤](dvd-r-validation.md)
+- **第一批开发**实现只读检查、追加预览和合成镜像生成。随后接入经授权的专用盘续刻与读回。同一入口自动识别单层 DVD-R，确认摘要标记实验状态。DVD+R、可擦写介质、Windows Live File System/UDF 和旧盘恢复单独验收。 [DVD-R 实盘步骤](dvd-r-validation.md)
 - **已知依据**包括单张 CD-R 上 Mac 与 Nero 的实体接续、Mac 续刻后 Windows 写入并由 Mac 读回，以及两种来源的离线回归。受控验收使用已知清单的专用盘。 [复现离线测试](../README.md#开发与测试)
 
 ## 命令与交互

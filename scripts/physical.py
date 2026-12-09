@@ -132,18 +132,10 @@ def _application_root():
     return root
 
 
-def _check_selected_medium(medium, experimental_dvd_r):
-    if medium == "DVD-R" and not experimental_dvd_r:
-        raise CliError("EXPERIMENTAL_DVD_R", "DVD-R writing requires --experimental-dvd-r and a dedicated test disc.")
-    if experimental_dvd_r and medium != "DVD-R":
-        raise CliError("UNSUPPORTED_MEDIA", "The experimental DVD-R option requires a single-layer DVD-R.")
-
-
-def prepare_plan(paths, *, snapshot=None, fixture=True, experimental_dvd_r=False):
+def prepare_plan(paths, *, snapshot=None, fixture=True):
     if snapshot is None:
         snapshot = current_disc()
     medium = snapshot[0]["medium"]
-    _check_selected_medium(medium, experimental_dvd_r)
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
@@ -160,8 +152,7 @@ def prepare_plan(paths, *, snapshot=None, fixture=True, experimental_dvd_r=False
                 "kind": PLAN_KIND if fixture else DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
-        if experimental_dvd_r:
-            plan["experimental_dvd_r"] = True
+        if medium == "DVD-R":
             plan["source_metadata_sha256"] = metadata_digest(metadata)
         plan["plan_id"] = plan_digest(plan)
         plan_path = workspace / "ready.json"
@@ -172,10 +163,9 @@ def prepare_plan(paths, *, snapshot=None, fixture=True, experimental_dvd_r=False
         raise
 
 
-def prepare_first_plan(paths=None, *, experimental_dvd_r=False):
+def prepare_first_plan(paths=None):
     disc = blank_disc()
     medium = disc["medium"]
-    _check_selected_medium(medium, experimental_dvd_r)
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
     files, directories = ({}, []) if paths is None else input_manifest(inputs, {})
     if paths is not None:
@@ -197,8 +187,6 @@ def prepare_first_plan(paths=None, *, experimental_dvd_r=False):
                 "kind": FIRST_PLAN_KIND if paths is None else FIRST_DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories, "budget_blocks": budget,
                 "image_blocks": blocks, "image_sha256": digest}
-        if experimental_dvd_r:
-            plan["experimental_dvd_r"] = True
         plan["plan_id"] = plan_digest(plan)
         path = workspace / "ready.json"
         write_plan(path, plan, durable=True)
@@ -208,17 +196,15 @@ def prepare_first_plan(paths=None, *, experimental_dvd_r=False):
         raise
 
 
-def burn_selected(paths, confirm, *, experimental_dvd_r=False):
+def burn_selected(paths, confirm):
     try:
         snapshot = current_disc()
     except DiscStatusError as error:
         if error.reason != "BLANK_DISC":
             raise
-        if error.medium:
-            _check_selected_medium(error.medium, experimental_dvd_r)
-        prepared = prepare_first_plan(paths, experimental_dvd_r=experimental_dvd_r)
+        prepared = prepare_first_plan(paths)
     else:
-        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False, experimental_dvd_r=experimental_dvd_r)
+        prepared = prepare_plan(paths, snapshot=snapshot, fixture=False)
 
     path = Path(prepared["plan_path"])
     result = append_once(path, confirm)
@@ -253,8 +239,7 @@ def _load_ready(path):
     disc = plan["disc"]
     medium = disc.get("medium")
     dvd_r = medium == "DVD-R"
-    if (medium not in ("CD-R", "DVD-R") or plan.get("experimental_dvd_r", False) is not dvd_r
-            or type(disc.get("session")) is not int
+    if (medium not in ("CD-R", "DVD-R") or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
             or not isinstance(disc.get("drive"), dict) or not isinstance(disc["drive"].get("model"), str)
             or type(disc.get("free_blocks")) is not int or disc["free_blocks"] <= 0
