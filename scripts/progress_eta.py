@@ -15,8 +15,17 @@ AVERAGE_WINDOW = 8
 def remaining_seconds(estimate, now=None):
     if estimate is None:
         return None
-    deadline, valid_until = estimate
     now = monotonic() if now is None else now
+    if isinstance(estimate, dict):
+        elapsed = now - estimate["started"]
+        closing = estimate["closing"]
+        if elapsed >= closing:
+            comparable = [duration for duration in estimate["samples"] if duration > elapsed]
+            if len(comparable) < 2:
+                return None
+            closing = median(comparable)
+        return ceil(closing - elapsed + estimate["readback"])
+    deadline, valid_until = estimate
     if now < min(deadline, valid_until):
         return ceil(deadline - now)
     return None
@@ -44,10 +53,13 @@ class TransferRate:
         return last_at + transfer_left + afterward, last_at + min(transfer_left, silence_limit)
 
 
+def _duration(value):
+    return type(value) in (int, float) and 0 < value <= 86_400
+
+
 def _usable_sample(sample):
     return (isinstance(sample, dict) and type(sample.get("blocks")) is int and 0 < sample["blocks"] <= 10_000_000
-            and all(type(sample.get(field)) in (int, float) and 0 < sample[field] <= 86_400
-                    for field in ("closing", "readback")))
+            and all(_duration(sample.get(field)) for field in ("closing", "readback")))
 
 
 def _usable_record(record):
@@ -116,13 +128,17 @@ class WriteTimingHistory:
     def record(self, key, sample):
         blocks = sample["blocks"]
         band = _size_band(blocks)
-        self.recent.append({"key": key, "blocks": blocks, "closing": sample["closing"], "readback": sample["readback"]})
+        record = {"key": key, "blocks": blocks, "closing": sample["closing"], "readback": sample["readback"]}
+        if _duration(sample.get("directory")):
+            record["directory"] = sample["directory"]
+        self.recent.append(record)
         self.recent = self.recent[-RECENT_WRITES:]
         closing = sample["closing"]
         # Normalize each readback to the lower bound of its size band before averaging.
         readback = sample["readback"] * band / blocks
         previous = next((item for item in reversed(self.averages) if item["key"] == key and item["blocks"] == band), None)
         measured = _average_measured(previous.get("measured") if previous else None, sample)
+        directory = previous.get("directory") if previous else None
         if previous is None:
             count = 1
         else:
@@ -131,8 +147,16 @@ class WriteTimingHistory:
             closing = previous["closing"] + weight * (closing - previous["closing"])
             readback = previous["readback"] + weight * (readback - previous["readback"])
             self.averages.remove(previous)
-        self.averages.append({"key": key, "blocks": band, "closing": closing, "readback": readback, "count": count,
-                              "measured": measured})
+        summary = {"key": key, "blocks": band, "closing": closing, "readback": readback, "count": count,
+                   "measured": measured}
+        if "directory" in record:
+            if _duration(directory):
+                directory += (record["directory"] - directory) / min(count, AVERAGE_WINDOW)
+            else:
+                directory = record["directory"]
+        if _duration(directory):
+            summary["directory"] = directory
+        self.averages.append(summary)
         self.averages = self.averages[-TIMING_GROUPS:]
 
     def estimator(self, key, blocks):
@@ -172,6 +196,10 @@ class WriteEstimate:
             readback = _size_adjusted_time(points, blocks, "readback") or readback
             if closing is not None and readback is not None:
                 self.baseline = closing, readback
+        self.closing_samples = [sample["closing"] for sample in comparable if blocks / 2 <= sample["blocks"] <= blocks * 2][-5:]
+        directories = [sample["directory"] for sample in selected if _duration(sample.get("directory"))]
+        directory = median(directories) if directories else (average or {}).get("directory")
+        self.directory = min(directory, self.baseline[1]) if self.baseline and _duration(directory) else None
 
     def observe(self, phase, percent, now):
         if phase == "Writing":
@@ -182,21 +210,29 @@ class WriteEstimate:
             started = self.starts.setdefault("closing", now)
             if self.baseline:
                 closing, readback = self.baseline
+                if len(self.closing_samples) >= 3:
+                    return {"started": started, "closing": closing, "readback": readback, "samples": self.closing_samples}
                 return started + closing + readback, started + closing
         elif phase == "Reading back":
             started = self.starts.setdefault("readback", now)
             self.reading.observe(percent, now)
-            if estimate := self.reading.estimate():
+            if estimate := self.reading.estimate(self.directory or 0):
                 return estimate
             if self.baseline and percent != 100:
                 deadline = started + self.baseline[1]
                 return deadline, deadline
+        elif phase == "Checking disc":
+            started = self.starts.setdefault("directory", now)
+            if self.directory:
+                return started + self.directory, started + self.directory
         return None
 
     def completed_sample(self, now):
         if "closing" in self.starts and "readback" in self.starts:
             sample = {"blocks": self.blocks, "closing": self.starts["readback"] - self.starts["closing"],
                       "readback": now - self.starts["readback"]}
+            if "directory" in self.starts:
+                sample["directory"] = now - self.starts["directory"]
             if _usable_sample(sample):
                 return sample
 
@@ -206,7 +242,10 @@ class ReadbackProgress:
         self.display = display
         self.rate = TransferRate()
 
-    def show(self, message, percent):
+    def show(self, message, percent=None):
         now = monotonic()
+        if message == "Checking the directory":
+            self.display.show("Checking disc", 99)
+            return
         self.rate.observe(percent, now)
         self.display.show(message, percent, remaining=remaining_seconds(self.rate.estimate(), now))

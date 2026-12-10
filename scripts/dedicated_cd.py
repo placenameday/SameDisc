@@ -165,7 +165,7 @@ def metadata_digest(metadata):
 
 
 def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, check_fixture=True,
-                   source_metadata_sha256=None, progress=None):
+                   source_metadata_sha256=None, progress=None, checking_directory=None):
     """Verify one new session and all prior track boundaries against the plan."""
     if (type(image_blocks) is not int or image_blocks < 19 or not isinstance(image_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)):
@@ -208,6 +208,8 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, ch
                 progress(done, image_blocks)
         if digest.hexdigest() != image_sha256:
             raise ReadbackError("READBACK_MISMATCH", "The recorded session differs from the approved image SHA-256.")
+        if checking_directory is not None:
+            checking_directory()
         _, entries, _ = _capture(status, [*previous, replace(latest, blocks=image_blocks)], latest.session, read_raw)
 
     if check_fixture:

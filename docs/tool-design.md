@@ -58,6 +58,13 @@ DVD-R 实验路线沿用 `drutil` 接收已验证 ISO，并请求写后挂载。
 
 提交时按设备独占一次写入，并先落盘记录尝试。区分已确认尚未启动、正在写入、等待读回和状态未知。已启动的任务只能读回复查，工具退出或状态不明时不自动重试。独立后台进程持有光驱锁，负责写入和读回，无需常驻服务。终端退出时后台进程继续运行。`samedisc status` 读取最近一次任务在本机保存的进度或结果。镜像、临时清单和未完成状态放在本机仅当前用户可访问的任务目录。读回成功后清理临时镜像，常规结果和日志只保留脱敏统计及原生工具退出码。办公盘按当前项目规则只读，私有目录和内容不进入计划、镜像或日志。
 
+## 实盘耗时的影响因素
+
+- **光驱、固件和盘型。** 同一光驱对 CD-R、DVD-R 和可擦写介质可能选用不同写速和转速策略。同盘型的介质也有不同的额定写速，光驱会按支持的组合选择策略。SameDisc 按光驱与盘型分组，用本次实际进度估算写速。 [LG 光驱规格](https://www.lg.com/us/support/products/documents/LG-Data-Storage-Spec-GP70NS50-121306-PR.pdf#page=2) · [ECMA-394 多速 CD-R](https://ecma-international.org/publications-and-standards/standards/ecma-394/) · [Pioneer 写入策略说明](https://pioneer.jp/device_e/product-e/ibs/device_e/dev00003r_e.html)
+- **首刻、续刻和盘上位置。** CD-R 每个会话含导入区、数据区和导出区，DVD-R 的增量写入有自己的边界区。支持恒定角速度或分区写入的光驱在不同盘上位置可能有不同吞吐量。首刻与续刻已分组，进一步比较时可以用计划已有的下一可写地址和会话数，分别观察收尾时间和实际写速。 [NEMA CD-R 区段结构](https://dicom.nema.org/medical/dicom/2022c/output/chtml/part12/sect_F.2.html) · [ECMA-359 DVD-R 增量写入](https://www.ecma-international.org/wp-content/uploads/ECMA-359_1st_edition_december_2004.pdf#page=139) · [LG 光驱速度策略](https://www.lg.com/us/support/products/documents/LG-Data-Storage-Spec-GP70NS50-121306-PR.pdf#page=2)
+- **镜像大小、文件数和目录。** SameDisc 先生成 ISO 镜像，再按扇区写入光盘。对实际写入时长，直接的输入是镜像块数。PDF、Word、图片等文件在组成镜像之后统一按数据扇区处理。文件数和目录结构会改变镜像元数据和目录校验工作量。比较这项影响时固定镜像大小，用少数大文件和大量小文件对比镜像准备与目录校验各自的时长。 [ECMA-119 的卷与文件结构](https://ecma-international.org/publications-and-standards/standards/ecma-119/) · [SameDisc 独立读回](../scripts/dedicated_cd.py)
+- **介质状态和实际波动。** 盘片质量、读回重试和接驳情况可能影响完成时间。用同一批次盘片和同一光驱比较样本，对同时改变的条件保留记录。已有资料说明这些变量为何相关，量化它们在本机上的影响需要实盘计时。 [加拿大文物保护研究所的光盘质量说明](https://www.canada.ca/en/conservation-institute/services/conservation-preservation-publications/canadian-conservation-institute-notes/longevity-recordable-cds-dvds.html)
+
 ## 给 SwiftUI 留的接口
 
 - 核心返回数据和结果，CLI 负责文字、确认提示和退出状态。SwiftUI 初版可在本机启动同一个可执行文件，无需重写光盘逻辑，也无需后台服务。

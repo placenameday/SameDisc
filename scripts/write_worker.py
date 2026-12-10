@@ -42,6 +42,7 @@ WRITE_STAGES = {
     "Finishing the session": ("Finalizing", 89, 90),
     "Waiting for disc": ("Waiting for disc", 90, 90),
     "Reading back": ("Reading back", 90, 99),
+    "Checking the directory": ("Checking disc", 99, 99),
 }
 
 

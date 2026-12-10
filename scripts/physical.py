@@ -583,7 +583,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),
-                                 progress=read_progress)
+                                 progress=read_progress, checking_directory=lambda: progress.show("Checking the directory"))
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else

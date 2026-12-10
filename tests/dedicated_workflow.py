@@ -363,7 +363,8 @@ if input() == 'yes':
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             history_path = physical._application_root() / "write-timings.json"
             key, _ = write_worker._history(history_path, {"disc": {}})
-            write_worker._save(history_path, [{"key": key, "blocks": 1, "closing": 20, "readback": 20}])
+            write_worker._save(history_path, [{"key": key, "blocks": 1, "closing": seconds, "readback": 20}
+                                              for seconds in (20, 40, 60, 80)])
             os.write(master, b"yes\n")
             wait_for(lambda: status().get("phase") == "Closing session")
             os.close(master)
@@ -371,12 +372,12 @@ if input() == 'yes':
             assert controller.wait(timeout=5) == -signal.SIGHUP
             state = status()
             assert state["status"] == "write_in_progress" and state["percent"] == 80
-            assert 1 <= state["remaining_seconds"] <= 40
-            deadline, _ = write_worker.read_private_json(write_worker._state_path(state))["estimate"]
-            with (mock.patch("write_worker.monotonic", return_value=deadline - 37),
+            assert 1 <= state["remaining_seconds"] <= 70
+            started = write_worker.read_private_json(write_worker._state_path(state))["estimate"]["started"]
+            with (mock.patch("write_worker.monotonic", return_value=started + 55),
                   redirect_stdout(StringIO()) as output):
                 cli.main(["status"])
-            assert "80%" in output.getvalue() and "Closing session" in output.getvalue() and "~00:00:37" in output.getvalue()
+            assert "80%" in output.getvalue() and "Closing session" in output.getvalue() and "~00:00:35" in output.getvalue()
             with mock.patch("physical._load_ready", return_value={"plan_id": "a" * 64}):
                 assert physical.verify_plan(work / "ready.json")["status"] == "write_in_progress"
             (work / "finish-write").touch()
@@ -384,9 +385,9 @@ if input() == 'yes':
             (work / "finish-readback").touch()
             wait_for(lambda: status()["status"] == "verified")
             assert status()["percent"] == 100 and status()["remaining_seconds"] == 0
-            wait_for(lambda: len(write_worker._history(history_path, {"disc": {}})[1].recent) == 2)
+            wait_for(lambda: len(write_worker._history(history_path, {"disc": {}})[1].recent) == 5)
             saved = write_worker.read_private_json(history_path)
-            assert saved["version"] == 1 and saved["averages"][0]["count"] == 2
+            assert saved["version"] == 1 and saved["averages"][0]["count"] == 5
             assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
     finally:
         if master is not None:
@@ -426,6 +427,27 @@ def test_write_estimate():
     assert calibrated.observe("Reading back", 100, 48) is None
     assert calibrated.completed_sample(50) == {"blocks": 200, "closing": 10, "readback": 20}
     print("PASS ETA learns from comparable writes and measured progress, then expires when stale")
+
+
+def test_finishing_estimate():
+    history = [{"blocks": 200, "closing": seconds, "readback": 20, "directory": 4}
+               for seconds in (10, 20, 40, 50, 70)]
+    estimate = WriteEstimate(200, history)
+    closing = estimate.observe("Closing session", None, 0)
+    assert remaining_seconds(closing, 20) == 40
+    assert remaining_seconds(closing, 42) == 38
+    assert remaining_seconds(closing, 50) is None
+    for now, percent in ((65, 10), (67, 20), (69, 30)):
+        reading = estimate.observe("Reading back", percent, now)
+    assert remaining_seconds(reading, 69) == 18  # 14 seconds of reading and 4 seconds of directory checks.
+    directory = estimate.observe("Checking disc", None, 83)
+    assert remaining_seconds(directory, 85) == 2
+    assert remaining_seconds(directory, 87) is None
+    assert estimate.completed_sample(87) == {"blocks": 200, "closing": 65, "readback": 22, "directory": 4}
+    history_store = WriteTimingHistory([])
+    history_store.record("a" * 64, estimate.completed_sample(87))
+    assert history_store.data()["averages"][0]["directory"] == 4
+    print("PASS slow closing ETA uses unfinished historical samples and readback ETA includes the directory check")
 
 
 def test_timing_history():
@@ -691,6 +713,7 @@ def test_default_burn(work):
 
 if __name__ == "__main__":
     test_write_estimate()
+    test_finishing_estimate()
     test_timing_history()
     test_size_adjusted_eta()
     with TemporaryDirectory(prefix="samedisc-close-test-") as folder:
