@@ -48,7 +48,6 @@ HINTS = {
     "DEVICE_UNAVAILABLE": "Check the optical drive's USB connection and run inspect again.",
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
     "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
-    "DVD_PLUS_R_TEST_ONLY": "DVD+R is experimental. A blank test disc can use samedisc plan --blank-test-disc.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
@@ -169,6 +168,10 @@ def emit_disc(result, ui, *, compact=False):
 def emit(result, json_output, *, compact=False):
     reason = result.get("reason")
     hint = HINTS.get(reason)
+    if reason == "DVD_PLUS_R_TEST_ONLY" or (reason == "BLANK_DISC" and result.get("medium") == "DVD+R"):
+        blank = reason == "BLANK_DISC" or result.get("blank")
+        hint = ("Use samedisc plan --blank-test-disc for a blank test disc." if blank
+                else "Use samedisc plan --test-disc with a verified Session A test disc.")
     if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         verify = f"samedisc verify --plan {shlex.quote(str(result['plan_path']))}"
         if result["status"] == "awaiting_readback":

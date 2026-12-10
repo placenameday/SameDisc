@@ -93,9 +93,18 @@ def _read_track(snapshot, track, blocks):
 
 
 def prepare_source(snapshot):
-    """Capture metadata and confirm that the only recorded track is synthetic session A."""
-    binding(snapshot)
+    """Confirm the test fixture and capture the directory to be carried forward."""
     status, tracks, _ = snapshot
+    if status["medium"] == "DVD+R":
+        source, metadata, previous, old_ranges = prepare_data_source(snapshot)
+        _, first, _ = _verify_session_a(snapshot, tracks[0])
+        for path, entry in first.items():
+            current = previous.get(path)
+            if (current is None or current.directory != entry.directory
+                    or (not entry.directory and (current.size != entry.size or (entry.size and current.lba != entry.lba)))):
+                raise InvalidImage("the latest directory does not preserve the known session A files")
+        return source, metadata, previous, old_ranges
+    binding(snapshot)
     source = initial_track(status, tracks)
     metadata, previous, old_ranges = _verify_session_a(snapshot, source)
     return source, metadata, previous, old_ranges
@@ -197,7 +206,7 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, ch
         with _read_track(snapshot, source, source.blocks) as read_raw:
             metadata, _, _ = _capture(status, previous, source.session, read_raw)
         if metadata_digest(metadata) != source_metadata_sha256:
-            raise ReadbackError("READBACK_MISMATCH", "The previous DVD-R session directory differs from the approved source.")
+            raise ReadbackError("READBACK_MISMATCH", "The previous DVD session directory differs from the approved source.")
 
     digest = sha256()
     with _read_track(snapshot, latest, image_blocks) as read_raw:

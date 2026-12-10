@@ -93,7 +93,7 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
         except InvalidImage:
             report.update(reason="UNSUPPORTED_FORMAT", message="The optical disc cannot be safely appended.")
     if report["reason"] is None and media["medium"] == "DVD+R":
-        report.update(reason="DVD_PLUS_R_TEST_ONLY", message="DVD+R append is pending physical validation.")
+        report.update(reason="DVD_PLUS_R_TEST_ONLY", message="DVD+R append is available for dedicated test discs.")
     report["appendable"] = report["reason"] is None
     if history:
         report["history"] = probes

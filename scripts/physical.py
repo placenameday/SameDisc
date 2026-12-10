@@ -68,7 +68,7 @@ def _require_same_disc(expected):
             if observed == expected:
                 return None
             raise CliError("DISC_CHANGED", "The blank disc or drive changed after planning.")
-        snapshot = current_disc()
+        snapshot = current_disc(allow_dvd_plus=True) if expected["medium"] == "DVD+R" else current_disc()
         if binding(snapshot) == expected:
             return snapshot
     except DiscStatusError:
@@ -146,8 +146,17 @@ def _disc_inputs(paths, previous, disc, *, source=None):
 
 def prepare_plan(paths, *, snapshot=None, fixture=True):
     if snapshot is None:
-        snapshot = current_disc()
+        try:
+            snapshot = current_disc()
+        except DiscStatusError as error:
+            if not fixture or error.reason != "UNSUPPORTED_MEDIA" or error.medium not in DVD_PLUS_LABELS:
+                raise
+            snapshot = current_disc(allow_dvd_plus=True)
+            if snapshot[0]["medium"] != "DVD+R":
+                raise DiscStatusError("DISC_CHANGED", "The medium changed while checking the DVD+ profile.")
     medium = snapshot[0]["medium"]
+    if medium == "DVD+R" and not fixture:
+        raise DiscStatusError("UNSUPPORTED_MEDIA", "DVD+R writing requires a dedicated test plan.", medium=medium)
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
@@ -164,7 +173,7 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
                 "retained_files": sum(not entry.directory for entry in previous.values()),
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
-        if medium == "DVD-R":
+        if medium in DVD_CAPACITIES:
             plan["source_metadata_sha256"] = metadata_digest(metadata)
         plan["plan_id"] = plan_digest(plan)
         plan_path = workspace / "ready.json"
@@ -259,32 +268,33 @@ def _load_ready(path):
         raise CliError("INVALID_PLAN", "The retained file count is invalid.")
     disc = plan["disc"]
     medium = disc.get("medium")
-    dvd_r = medium == "DVD-R"
-    if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] != FIRST_PLAN_KIND)
+    if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] not in (FIRST_PLAN_KIND, PLAN_KIND))
             or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
             or not isinstance(disc.get("drive"), dict) or not isinstance(disc["drive"].get("model"), str)
             or type(disc.get("free_blocks")) is not int or disc["free_blocks"] <= 0
             or type(disc.get("next_lba")) is not int):
         raise CliError("INVALID_PLAN", "The plan does not contain a valid optical disc snapshot.")
-    if dvd_r and not _is_sha256(disc.get("insertion_sha256")):
-        raise CliError("INVALID_PLAN", "The DVD-R plan has no verified insertion binding.")
+    dvd = medium in DVD_CAPACITIES
+    if dvd and not _is_sha256(disc.get("insertion_sha256")):
+        raise CliError("INVALID_PLAN", "The DVD plan has no verified insertion binding.")
     if plan["kind"] in FIRST_KINDS:
         insertion = disc.get("insertion_sha256")
         if disc["session"] != 0 or disc["next_lba"] != 0 or not _is_sha256(insertion):
             raise CliError("INVALID_PLAN", "The plan does not match a blank test disc.")
         if plan["kind"] == FIRST_PLAN_KIND and (plan["inputs"] or plan["files"] or plan["directories"]):
             raise CliError("INVALID_PLAN", "The built-in session plan must use its original test files.")
-    elif (disc["session"] < 1 or (plan["kind"] == PLAN_KIND and disc["session"] != 1) or disc["next_lba"] <= 0
+    elif (disc["session"] < 1 or (plan["kind"] == PLAN_KIND and medium != "DVD+R" and disc["session"] != 1)
+          or disc["next_lba"] <= 0
           or not isinstance(disc.get("tracks"), list)
-          or (not _is_sha256(disc.get("identity_sha256")) and not (dvd_r and disc.get("identity_sha256") is None))):
+          or (not _is_sha256(disc.get("identity_sha256")) and not (dvd and disc.get("identity_sha256") is None))):
         raise CliError("INVALID_PLAN", "The plan does not match a recorded disc.")
     source_digest = plan.get("source_metadata_sha256")
-    if dvd_r and plan["kind"] not in FIRST_KINDS:
+    if dvd and plan["kind"] not in FIRST_KINDS:
         if not _is_sha256(source_digest):
-            raise CliError("INVALID_PLAN", "The DVD-R plan has no verified source directory digest.")
+            raise CliError("INVALID_PLAN", "The DVD plan has no verified source directory digest.")
     elif source_digest is not None:
-        raise CliError("INVALID_PLAN", "This plan cannot specify a DVD-R source directory digest.")
+        raise CliError("INVALID_PLAN", "This plan cannot specify a DVD source directory digest.")
     if plan["kind"] != FIRST_PLAN_KIND and (not plan["inputs"] or not (plan["files"] or plan["directories"])):
         raise CliError("INVALID_PLAN", "The plan contains no selected files or directories.")
     return plan
@@ -304,8 +314,8 @@ def _check_ready(plan_path, plan):
         source, metadata, previous, ranges = _verify_source(snapshot, fixture=plan["kind"] == PLAN_KIND)
         if "retained_files" in plan and plan["retained_files"] != sum(not entry.directory for entry in previous.values()):
             raise CliError("DISC_CHANGED", "The original directory count changed after planning.")
-        if disc["medium"] == "DVD-R" and metadata_digest(metadata) != plan["source_metadata_sha256"]:
-            raise CliError("DISC_CHANGED", "The source DVD-R directory changed after planning.")
+        if disc["medium"] in DVD_CAPACITIES and metadata_digest(metadata) != plan["source_metadata_sha256"]:
+            raise CliError("DISC_CHANGED", "The source DVD directory changed after planning.")
     if plan["kind"] == FIRST_PLAN_KIND:
         verified = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
     else:

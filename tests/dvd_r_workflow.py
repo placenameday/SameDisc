@@ -14,9 +14,11 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from offline_sessions import BLOCK, append_image, read_image, verify
+from append_image import build_append_image
 from preview_boundaries import DRUTIL, INFO, LABEL, PRESENT, device_xml
 import cd_device
 import cli
+from dedicated_cd import prepare_data_source
 import physical
 from sessions import SESSIONS, make_source
 
@@ -309,7 +311,7 @@ def check_workflow(work):
         print(f"Simulated session {index}, start LBA {start}, {end - start} image blocks, SHA-256 {digest}")
 
 
-def check_plus_first_write(work):
+def check_plus_workflow(work):
     drive = FileDVD(work)
     drive.medium = "DVD+R"
     drive.status_label = "DVD+RW"
@@ -353,7 +355,41 @@ def check_plus_first_write(work):
         assert not inspected["appendable"] and inspected["next_writable_lba"] == drive.addresses[1]
         run_cli(payload, status_code=1, reason="UNSUPPORTED_MEDIA")
         assert len(drive.write_hashes) == 1
-    print("PASS DVD+R profile overrides the incorrect XML label, rejects mismatches and verifies one fixture first write")
+
+        # Simulate the external writer inserting a second session before SameDisc continues.
+        second = work / "B"
+        make_source(second, SESSIONS[1])
+        source, metadata, previous, ranges = prepare_data_source(cd_device.current_disc(allow_dvd_plus=True))
+        additions = {name: (second / name, physical.file_state(second / name)[1]) for name in SESSIONS[1]}
+        image = work / "external.iso"
+        build_append_image(image, metadata, source, drive.addresses[1], previous, ranges, additions, set())
+        drive.ranges = append_image(drive.disc, image, drive.addresses[1], drive.ranges)
+        earlier, _ = read_image(drive.disc, drive.addresses[1], drive.ranges)
+        third = work / "C"
+        make_source(third, SESSIONS[2])
+        paths = [third / "New Files", third / "final.txt"]
+
+        first_file_lba = earlier["ascii.txt"][0].lba
+        with drive.disc.open("r+b") as disc_file:
+            disc_file.seek(first_file_lba * BLOCK)
+            original = disc_file.read(1)
+            disc_file.seek(first_file_lba * BLOCK)
+            disc_file.write(bytes([original[0] ^ 1]))
+        run_cli("plan", "--test-disc", *paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
+        with drive.disc.open("r+b") as disc_file:
+            disc_file.seek(first_file_lba * BLOCK)
+            disc_file.write(original)
+
+        append_plan = run_cli("plan", "--test-disc", *paths)
+        assert append_plan["source_session"] == 2 and append_plan["target_lba"] == drive.addresses[2]
+        assert (append_plan["retained_files"], append_plan["new_files"]) == (6, 2)
+        assert len(drive.write_hashes) == 1
+        result = run_cli("append", "--plan", append_plan["plan_path"])
+        assert result["status"] == "verified" and result["session"] == 3 and result["files"] == 8
+        actual, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
+        verify(actual, dirs, SESSIONS[0] | SESSIONS[1] | SESSIONS[2], earlier, drive.ranges[-1])
+        assert len(drive.write_hashes) == 2
+    print("PASS DVD+R profile and fixture gating, initial verification, external session import, and third write")
 
 
 if __name__ == "__main__":
@@ -364,4 +400,4 @@ if __name__ == "__main__":
         check_workflow(Path(directory))
     with (TemporaryDirectory(prefix="samedisc-dvd-plus-r-") as directory,
           mock.patch("write_worker.run_confirmed", side_effect=run_inline)):
-        check_plus_first_write(Path(directory))
+        check_plus_workflow(Path(directory))
