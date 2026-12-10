@@ -128,6 +128,22 @@ def latest_write():
     return state
 
 
+def record_verified_readback(result):
+    """Publish a manual readback result for this write without changing last-write.json."""
+    path = _state_path(result)
+    try:
+        previous = read_private_json(path)
+    except FileNotFoundError:
+        previous = {}
+    state = {**result, "percent": 100, "remaining_seconds": 0}
+    if isinstance(previous, dict) and previous.get("plan_id") == result["plan_id"]:
+        if previous.get("status") == "verified":
+            return
+        if isinstance(previous.get("plan_path"), str):
+            state["plan_path"] = previous["plan_path"]
+    _save(path, state, durable=True)
+
+
 class WriteProgress:
     live = True
 

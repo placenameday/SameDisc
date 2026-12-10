@@ -200,18 +200,27 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
             assert physical.verify_plan(path)["native_exit"] == native_exit
             return
         assert report["status"] == "awaiting_readback"
+        last_write = physical._application_root() / "last-write.json"
+        physical.write_plan(last_write, {"plan_id": plan["plan_id"], "plan_path": str(path)})
+        physical.write_plan(write_worker._state_path(report), report)
         with redirect_stdout(StringIO()) as stdout:
             assert cli.main(["verify", "--plan", str(path), "--json"]) == 1
         pending = json.loads(stdout.getvalue())
         assert pending["status"] == "awaiting_readback" and "verify --plan" in pending["hint"]
+        assert write_worker.latest_write()["status"] == "awaiting_readback"
         drive.ejected = False
         drive.device = "disk5"
         report = physical.verify_plan(path)
         assert report["status"] == "verified" and report["image_sha256"] == plan["image_sha256"], report
         assert report["files"] == 5 and report["next_lba"] > NEXT_LBA
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main(["status", "--json"]) == 0
+        status = json.loads(stdout.getvalue())
+        assert status["status"] == "verified" and status["percent"] == 100 and status["plan_path"] == str(path)
         assert not (path.parent / physical.IMAGE_NAME).exists()
         drive.identity = "different disc during readback"
         assert physical.verify_plan(path)["reason"] == "DISC_CHANGED"
+        assert write_worker.latest_write()["status"] == "verified"
         drive.identity = original_identity
         assert physical.verify_plan(path)["status"] == "verified"
         drive.corrupt = True
@@ -576,6 +585,18 @@ def test_failed_media(work):
             with mock.patch("physical.current_disc", return_value=(media, observed_tracks, identity)), redirect_stdout(StringIO()) as output:
                 assert cli.main(["plan", "--test-disc", "sample.txt", "--json"]) == 1
             assert json.loads(output.getvalue())["reason"] == reason
+
+    oversized = work / "oversized.iso"
+    with oversized.open("wb") as handle:
+        handle.truncate(FREE_BLOCKS * BLOCK)
+    blank = {"medium": "CD-R", "next_lba": 0, "free_blocks": FREE_BLOCKS}
+    with (mock.patch("physical.blank_disc", return_value=blank),
+          mock.patch("physical.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd._read_track", side_effect=drive.read_track),
+          mock.patch("cli_plan.file_state", side_effect=AssertionError("selected file should not be read"))):
+        expect_reason("INSUFFICIENT_SPACE", lambda: physical.prepare_first_plan([str(oversized)]))
+        expect_reason("INSUFFICIENT_SPACE", lambda: physical.prepare_plan([str(oversized)]))
 
     plan = {"plan_id": "test", "disc": {}, "kind": physical.PLAN_KIND}
     path = work / "plan.json"

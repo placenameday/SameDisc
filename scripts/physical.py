@@ -21,7 +21,7 @@ from append_image import (
 )
 from cd_device import DiscStatusError, blank_disc, current_disc
 from cli_plan import (
-    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, payload_blocks,
+    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
 from dedicated_cd import ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, verify_written
@@ -135,6 +135,14 @@ def _application_root():
     return root
 
 
+def _disc_inputs(paths, previous, disc, *, source=None):
+    def check_capacity(blocks):
+        required = _with_session_overhead(blocks, source, disc["next_lba"], disc["medium"])
+        ensure_space(required, disc["free_blocks"])
+
+    return input_manifest(paths, previous, check_capacity=check_capacity)
+
+
 def prepare_plan(paths, *, snapshot=None, fixture=True):
     if snapshot is None:
         snapshot = current_disc()
@@ -142,8 +150,7 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
-    files, directories = input_manifest(inputs, previous)
-    ensure_space(_with_session_overhead(payload_blocks(files), source, disc["next_lba"], medium), disc["free_blocks"])
+    files, directories = _disc_inputs(inputs, previous, disc, source=source)
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
@@ -171,9 +178,7 @@ def prepare_first_plan(paths=None):
     disc = blank_disc()
     medium = disc["medium"]
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
-    files, directories = ({}, []) if paths is None else input_manifest(inputs, {})
-    if paths is not None:
-        ensure_space(_with_session_overhead(payload_blocks(files), None, 0, medium), disc["free_blocks"])
+    files, directories = ({}, []) if paths is None else _disc_inputs(inputs, {}, disc)
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
@@ -599,6 +604,8 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
 
 
 def verify_plan(plan_path, *, progress=None):
+    from write_worker import record_verified_readback
+
     plan = _load_ready(plan_path)
     if not os.path.lexists(_attempt_path(plan)):
         raise CliError("NO_WRITE_ATTEMPT", "The plan has no recorded write to verify.")
@@ -620,6 +627,10 @@ def verify_plan(plan_path, *, progress=None):
             result = _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
                                       progress=ReadbackProgress(display))
             if result["status"] == "verified":
+                try:
+                    record_verified_readback(result)
+                except (OSError, CliError):
+                    result["status_update_pending"] = True
                 display.complete()
             return result
     except CliError as error:

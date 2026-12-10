@@ -170,7 +170,8 @@ def check_image_boundaries(work):
             assert "unsupported volume descriptor type 0" in str(error)
         else:
             raise AssertionError("boot metadata passed capture")
-        with mock.patch("cli_plan.FREE_BLOCKS", 1):
+        with (mock.patch("cli_plan.FREE_BLOCKS", 1),
+              mock.patch("cli_plan.file_state", side_effect=AssertionError("selected file should not be read"))):
             try:
                 cli_plan.create_plan("nero", [str(path)])
             except cli_plan.CliError as error:
@@ -178,6 +179,16 @@ def check_image_boundaries(work):
                 assert error.details["required_blocks"] > error.details["free_blocks"] == 1
             else:
                 raise AssertionError("capacity limit bypassed")
+
+        def grow_input(_):
+            path.write_bytes(b"changed size")
+
+        try:
+            cli_plan.input_manifest([str(path)], previous, check_capacity=grow_input)
+        except cli_plan.CliError as error:
+            assert error.reason == "INPUT_CHANGED"
+        else:
+            raise AssertionError("input size changed after the capacity check")
     print("PASS core rejects conflicting names and boot records; fixture remains isolated from devices")
 
 

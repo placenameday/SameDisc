@@ -28,6 +28,11 @@ class CliError(ValueError):
         self.details = details if details is not None else {}
 
 
+def _check_input_size(path, size, limit):
+    if size > limit:
+        raise CliError("FILE_TOO_LARGE", f"{Path(path).name!r} is too large for a single file on this disc.")
+
+
 def file_state(path, *, private=False, max_bytes=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
@@ -35,8 +40,8 @@ def file_state(path, *, private=False, max_bytes=None):
             raise CliError("INVALID_INPUT", "Expected a regular local file.")
         if private and (before.st_uid != os.getuid() or before.st_mode & 0o077):
             raise CliError("INVALID_PLAN", "The plan and synthetic image must be private to their owner.")
-        if max_bytes is not None and before.st_size > max_bytes:
-            raise CliError("FILE_TOO_LARGE", f"{Path(path).name!r} is too large for a single file on this disc.")
+        if max_bytes is not None:
+            _check_input_size(path, before.st_size, max_bytes)
         digest = file_digest(handle, "sha256").hexdigest()
         after = os.fstat(handle.fileno())
         if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
@@ -46,7 +51,7 @@ def file_state(path, *, private=False, max_bytes=None):
     return before.st_size, digest
 
 
-def input_manifest(paths, original):
+def input_manifest(paths, original, *, check_capacity=None):
     validate_names(original)
     existing = {path_key(path): (path, entry.directory) for path, entry in original.items()}
     known = existing.copy()
@@ -58,9 +63,9 @@ def input_manifest(paths, original):
             check_name(source.name)
         except JolietNameError as error:
             raise CliError(error.reason, f"Windows-compatible discs cannot use this name: {target!r}.") from error
-        mode = source.lstat().st_mode
-        directory = stat.S_ISDIR(mode)
-        if not directory and not stat.S_ISREG(mode):
+        info = source.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
             raise CliError("INVALID_INPUT", f"{target!r} is not a regular file or folder.")
         key = path_key(target)
         if key in known and (not directory or known[key] != (target, True)):
@@ -71,18 +76,26 @@ def input_manifest(paths, original):
             for child in sorted(source.iterdir()):
                 visit(child, f"{target}/{child.name}")
         else:
-            size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
-            files[target] = {"path": str(source), "bytes": size, "sha256": digest}
+            _check_input_size(source, info.st_size, MAX_ISO_FILE_BYTES)
+            files[target] = {"path": str(source), "bytes": info.st_size}
 
-    for value in paths:
-        source = Path(os.path.abspath(value))
-        try:
+    try:
+        for value in paths:
+            source = Path(os.path.abspath(value))
             visit(source, source.name)
-        except (FileNotFoundError, PermissionError) as error:
-            name = Path(error.filename).name if error.filename else source.name
-            raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error
-    if not files and not (directories - original.keys()):
-        raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
+        if not files and not (directories - original.keys()):
+            raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
+        if check_capacity is not None:
+            check_capacity(payload_blocks(files))
+        for file in files.values():
+            source = Path(file["path"])
+            size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
+            if size != file["bytes"]:
+                raise CliError("INPUT_CHANGED", f"{source.name!r} changed size during preparation.")
+            file["sha256"] = digest
+    except (FileNotFoundError, PermissionError) as error:
+        name = Path(error.filename).name if error.filename else source.name
+        raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error
     return files, sorted(directories)
 
 
@@ -143,8 +156,8 @@ def payload_blocks(files):
     return sum((file["bytes"] + BLOCK - 1) // BLOCK for file in files.values())
 
 
-def estimate_blocks(files):
-    return payload_blocks(files) + DIRECTORY_ESTIMATE + SESSION_OVERHEAD
+def estimate_blocks(blocks):
+    return blocks + DIRECTORY_ESTIMATE + SESSION_OVERHEAD
 
 
 def ensure_space(required, available):
@@ -162,9 +175,9 @@ def create_plan(fixture, paths):
         image = make_disc(workspace, fixture)
         image.chmod(0o600)
         source, _, original, _ = read_disc(image, fixture)
-        files, directories = input_manifest(paths, original)
-        estimate = estimate_blocks(files)
-        ensure_space(estimate, FREE_BLOCKS)
+        files, directories = input_manifest(
+            paths, original, check_capacity=lambda blocks: ensure_space(estimate_blocks(blocks), FREE_BLOCKS))
+        estimate = estimate_blocks(payload_blocks(files))
         _, source_sha256 = file_state(image, private=True)
         plan_path = workspace / "plan.json"
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,

@@ -250,6 +250,8 @@ def emit(result, json_output, *, compact=False):
         details.append(f"{result['files']} {'file' if result['files'] == 1 else 'files'} on disc")
         details.append(f"{byte_size(result['free_blocks'] * BLOCK)} writable")
         ui.status("Verified", details=details)
+        if result.get("status_update_pending"):
+            ui.details("Could not save the verified result for samedisc status.")
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
                     "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}
