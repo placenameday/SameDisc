@@ -28,4 +28,4 @@ A、B、C 组沿用现有的 `work/cd-01-source/`，相对路径及预期摘要�
 
 在这张 DVD+R 上，Finder 自动挂载的卷仍显示第 1 段。SameDisc 可从盘面列出并核验最新目录。macOS 的 `mount_cd9660` 支持按起始扇区指定会话，需单独验证其在这张盘上的挂载行为。 [macOS 挂载手册](https://keith.github.io/xcode-man-pages/mount_cd9660.8.html)
 
-`samedisc plan --test-disc <新增路径…>` 为专用 DVD+R 准备续刻计划。它核验第 1 段 A 组文件以及最新目录对它们的引用，再按当前下一可写地址生成镜像。第三段的镜像已用实盘地址 5168 通过离线核验，保留 5 个旧文件并加入 2 个合成文件。第三段实写及互操作仍待验。
+`samedisc plan --test-disc <新增路径…>` 为专用 DVD+R 准备续刻计划。它核验第 1 段 A 组文件以及最新目录对它们的引用，再按当前下一可写地址生成镜像。SameDisc 已在 LBA 5168 接续 Nero 写入第 3 段。写后核对镜像和 7 个文件，包括 5 个原文件和 2 个新增合成文件。下一可写地址为 7680。Finder 默认挂载仍显示第 1 段，第三段的 Windows/Nero 读回待验。
