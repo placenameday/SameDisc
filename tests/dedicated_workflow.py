@@ -454,6 +454,32 @@ def test_timing_history():
     print("PASS rare ETA categories survive recent sample eviction; averages update and recent medians take priority")
 
 
+def test_size_adjusted_eta():
+    same_drive, other_drive = "a" * 64, "b" * 64
+    samples = [{"key": same_drive, "blocks": blocks, "closing": 12 + blocks / 100,
+                "readback": 20 + blocks / 20} for blocks in (100, 400, 800)]
+    history = WriteTimingHistory(samples)
+    assert history.estimator(same_drive, 300).baseline == (15, 35)
+    # Outside the observed interval or with only two sizes, use the existing baseline.
+    assert history.estimator(same_drive, 1000).baseline == (20, 75)
+    assert WriteTimingHistory(samples[:2]).estimator(same_drive, 300).baseline == (16, 30)
+    assert history.estimator(other_drive, 300).baseline is None
+
+    # The old per-band averages can recover actual sizes from still-available recent samples.
+    saved = history.data()
+    saved["averages"] = [{key: value for key, value in row.items() if key != "measured"} for row in saved["averages"]]
+    history = WriteTimingHistory(saved)
+    for _ in range(20):
+        history.record(other_drive, {"blocks": 300, "closing": 123, "readback": 456})
+    history = WriteTimingHistory(history.data())
+    assert history.estimator(same_drive, 300).baseline == (15, 35)
+    assert history.estimator(other_drive, 300).baseline == (123, 456)
+
+    noisy = WriteTimingHistory([*samples[:2], {**samples[2], "readback": 2000}])
+    assert noisy.estimator(same_drive, 300).baseline == (15, 75)
+    print("PASS ETA combines fixed and size-dependent time inside the same observed class, with noisy-fit fallback")
+
+
 def test_first_session(work):
     drive = FileDrive(work, "nero")
     drive_info = drive.snapshot()[0]["drive"]
@@ -666,6 +692,7 @@ def test_default_burn(work):
 if __name__ == "__main__":
     test_write_estimate()
     test_timing_history()
+    test_size_adjusted_eta()
     with TemporaryDirectory(prefix="samedisc-close-test-") as folder:
         test_terminal_close(Path(folder))
     with mock.patch.object(write_worker, "run_confirmed", side_effect=run_inline):
