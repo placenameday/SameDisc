@@ -1,6 +1,6 @@
 """One authorized write to a verified optical disc and independent readback."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 from hashlib import sha256
@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import termios
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
 
@@ -370,10 +371,37 @@ NATIVE_STAGES = (
 NATIVE_PERCENT = re.compile(rb"(?:\[[ #*=<>.:-]*\]\s*)?(\d{1,3})\s*%")
 
 
+def _writer_frames(line, chunk):
+    # drutil updates the visible line in place, including backspace-space-backspace erasures.
+    for part in re.split(rb"([\r\n\x08])", chunk):
+        if part == b"\x08":
+            del line[-1:]
+        elif part in (b"\r", b"\n"):
+            yield line.strip()
+            line.clear()
+        else:
+            line.extend(part)
+            del line[256:]
+    yield line.strip()
+
+
+def _writer_update(frame):
+    for pattern, label in NATIVE_STAGES:
+        match = re.match(pattern, frame)
+        if match:
+            suffix = frame[match.end():].strip()
+            if suffix in (b"", b"done."):
+                return label, None
+            if percent := NATIVE_PERCENT.fullmatch(suffix):
+                return label, int(percent[1])
+    percent = NATIVE_PERCENT.fullmatch(frame)
+    return None, int(percent[1]) if percent else None
+
+
 def _watch_writer(stream, progress):
     stage = "Writing"
     percent = None
-    pending = b""
+    line = bytearray()
     start = last_update = monotonic()
     with selectors.DefaultSelector() as selector:
         selector.register(stream, selectors.EVENT_READ)
@@ -382,19 +410,14 @@ def _watch_writer(stream, progress):
                 chunk = os.read(stream.fileno(), 4096)
                 if not chunk:
                     return
-                frames = re.split(rb"[\r\n\x08]", pending + chunk)
-                pending = frames.pop()[-256:]
-                for frame in frames:
-                    frame = frame.strip()
-                    for pattern, label in NATIVE_STAGES:
-                        if re.fullmatch(pattern, frame) and label != stage:
-                            stage, percent = label, None
-                            progress.show(stage)
-                            last_update = monotonic()
-                            break
-                    match = NATIVE_PERCENT.fullmatch(frame)
-                    if match and (value := int(match[1])) <= 100 and (percent is None or value > percent):
+                for frame in _writer_frames(line, chunk):
+                    previous = stage, percent
+                    label, value = _writer_update(frame)
+                    if label and label != stage:
+                        stage, percent = label, None
+                    if value is not None and value <= 100 and (percent is None or value > percent):
                         percent = value
+                    if (stage, percent) != previous:
                         progress.show(stage, percent)
                         last_update = monotonic()
             now = monotonic()
@@ -403,19 +426,49 @@ def _watch_writer(stream, progress):
                 last_update = now
 
 
+# Popen creates the isolated session. The launcher gives it a private /dev/tty, then replaces itself.
+# drutil queries that terminal for its display width and still writes progress to stdout.
+ATTACH_WRITER_TERMINAL = """
+import fcntl, os, signal, sys, termios
+
+terminal = int(sys.argv[1])
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+try:
+    fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+except OSError:
+    pass
+finally:
+    os.close(terminal)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 def _burn_image(image, lock_fd, progress):
     progress.show("Writing")
-    # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
-    with (_ignore_terminal_interrupts(),
-          subprocess.Popen(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
-                            "-noerase", "-verify", "-mount", str(image)], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                           pass_fds=(lock_fd,)) as writer):
-        try:
-            _watch_writer(writer.stdout, progress)
-        except OSError:
-            writer.communicate()
-    return writer
+    command = ["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
+               "-noerase", "-verify", "-mount", str(image)]
+    descriptors = (lock_fd,)
+    # Keep the writer detached from the user's terminal. A missing private terminal only costs progress.
+    with _ignore_terminal_interrupts(), ExitStack() as terminal:
+        if progress.live:
+            try:
+                master, slave = os.openpty()
+                terminal.callback(os.close, master)
+                terminal.callback(os.close, slave)
+                termios.tcsetwinsize(slave, (24, 80))
+            except OSError:
+                pass
+            else:
+                command = [sys.executable, "-I", "-S", "-c", ATTACH_WRITER_TERMINAL, str(slave), *command]
+                descriptors += (slave,)
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, start_new_session=True, pass_fds=descriptors) as writer:
+            try:
+                _watch_writer(writer.stdout, progress)
+            except OSError:
+                writer.communicate()
+        return writer
 
 
 def _attempt_path(plan):

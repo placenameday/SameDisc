@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise confirmation and real sector verification using a file-backed test drive."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
@@ -205,35 +205,65 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
     print(f"PASS {fixture}: only one confirmed write, ejection and reinsertion, exact SHA-256 and corrupt readback")
 
 
-def test_interrupt(work):
+def test_interrupt(work, *, terminal):
     real_popen = subprocess.Popen
     original_handler = signal.getsignal(signal.SIGINT)
 
     def command(args, **kwargs):
-        assert args[0] == "/usr/bin/drutil" and kwargs["start_new_session"] is True
-        assert "-appendable" in args and "-noerase" in args and "-mount" in args and "-eject" not in args
+        native = args.index("/usr/bin/drutil")
+        assert kwargs["start_new_session"] is True
+        assert args[native + 1:] == ["-drive", "usb", "-drive", "1", "burn", "-appendable",
+                                      "-noerase", "-verify", "-mount", str(work / "fake.iso")]
         assert kwargs["stdin"] == subprocess.DEVNULL and "timeout" not in kwargs
         assert kwargs["stdout"] == subprocess.PIPE and kwargs["stderr"] == subprocess.STDOUT
-        script = (
-            "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); "
-            r"os.write(1, b'Writing track 1 ...\r [***  ] 42%\rraw-private-progress\nVerifying...\n')"
-        )
-        fd, = kwargs["pass_fds"]
-        return real_popen([sys.executable, "-c", script, str(fd)], **kwargs)
+        script = """
+import os, signal, sys, termios
+os.fstat(int(sys.argv[1]))
+assert os.getsid(0) == os.getpid()
+assert os.read(0, 1) == b''
+os.kill(os.getppid(), signal.SIGINT)
+os.kill(os.getpid(), signal.SIGINT)
+"""
+        if terminal:
+            fd, slave = kwargs["pass_fds"]
+            assert native > 0 and args[native - 1] == str(slave)
+            script += r"""
+tty = os.open('/dev/tty', os.O_RDONLY)
+assert termios.tcgetwinsize(tty) == (24, 80)
+os.close(tty)
+os.kill(os.getpid(), signal.SIGHUP)
+os.write(1, b'Preparing track 1 ... [**  ] 12%\r'
+            b'Writing track 1 ... [***  ] 42%\b \b\b \b3%\n'
+            b'raw-private-progress 99%\nVerifying... [****  ] 78%')
+"""
+        else:
+            fd, = kwargs["pass_fds"]
+            assert native == 0
+            script += r"os.write(1, b'Writing track 1 ...\rraw-private-progress 99%\nVerifying...')"
+        return real_popen([*args[:native], sys.executable, "-c", script, str(fd)], **kwargs)
 
     fd = os.open(work / "fake.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        with (mock.patch("physical.subprocess.Popen", side_effect=command),
-              redirect_stderr(StringIO()) as progress):
-            with ProgressLine(progress) as display:
-                result = physical._burn_image(work / "fake.iso", fd, display)
+        fallback = nullcontext() if terminal else mock.patch("physical.os.openpty", side_effect=OSError)
+        progress = StringIO()
+        with (fallback, mock.patch("physical.subprocess.Popen", side_effect=command) as launch,
+              ProgressLine(progress) as display):
+            display.ui.live = True
+            result = physical._burn_image(work / "fake.iso", fd, display)
     finally:
         os.close(fd)
-    assert result.returncode == 0
-    assert "Writing data · 42%" in progress.getvalue() and "Drive verification" in progress.getvalue()
-    assert "raw-private-progress" not in progress.getvalue()
+    assert result.returncode == 0 and launch.call_count == 1
+    output = progress.getvalue()
+    assert "Writing data" in output and "Drive verification" in output
+    if terminal:
+        assert "12%  Preparing the drive" in output and "43%  Writing data" in output
+        assert "78%  Drive verification" in output
+    else:
+        assert "%" not in output
+    assert "raw-private-progress" not in output and "99%" not in output
     assert signal.getsignal(signal.SIGINT) == original_handler
-    print("PASS simulated writer survives terminal Ctrl-C; CLI restores its signal handler")
+    print(f"PASS {'private terminal and native progress' if terminal else 'terminal allocation failure fallback'}"
+          " with one writer launch that survives Ctrl-C")
 
 
 def test_first_session(work):
@@ -459,7 +489,8 @@ if __name__ == "__main__":
         workflow(Path(folder), "nero", native_exit=1)
         print("PASS native failure exit code survives readback without raw diagnostics")
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        test_interrupt(Path(folder))
+        test_interrupt(Path(folder), terminal=True)
+        test_interrupt(Path(folder), terminal=False)
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
         test_first_session(Path(folder))
     with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:

@@ -105,14 +105,16 @@ class FileDVD:
     def popen(self, args, **kwargs):
         if args[0] == "xorriso":
             return self.real_popen(args, **kwargs)
-        assert args[:-1] == WRITER, args
+        native = args.index(WRITER[0])
+        assert args[native:-1] == WRITER, args
         assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["start_new_session"]
         image = Path(args[-1])
         self.write_hashes.append(physical.file_state(image)[1])
         self.ranges = append_image(self.disc, image, self.addresses[len(self.ranges)], self.ranges)
         # Exercise readback after macOS replaces the IOMedia registration on remount.
         self.insertion += 1
-        return self.real_popen([sys.executable, "-c", "print('Writing track 1 ...\\r 37%\\rVerifying...')"], **kwargs)
+        output = "print('Writing track 1 ... [***  ] 37%\\rVerifying...')"
+        return self.real_popen([*args[:native], sys.executable, "-c", output], **kwargs)
 
 
 class Terminal(StringIO):
