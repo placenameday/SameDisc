@@ -674,7 +674,7 @@ def test_default_burn(work):
           mock.patch("physical.sleep", side_effect=lambda _: setattr(drive, "ejected", False)) as settle,
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True))):
         for answer in ("\n", "n\n", "No\n", "maybe\n", ""):
-            with mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)):
+            with mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=StringIO(answer).readline)):
                 assert "plan_path" not in burn(first, "cancelled")
         assert not list(physical._application_root().glob("cd-r-*"))
         assert drive.writes == 0

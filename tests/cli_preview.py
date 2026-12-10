@@ -7,6 +7,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,10 @@ from unicodedata import east_asian_width
 from unittest import mock
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
+from cd_device import DiscStatusError
 from cli import confirm_write, emit, emit_disc
 from cli import main as cli_main
-from cli_plan import ensure_space
+from cli_plan import CliError, ensure_space, input_manifest
 from fixture_disc import read_disc
 from terminal_ui import ProgressLine, Terminal
 
@@ -76,10 +78,12 @@ def check_build(work, fixture, source_format):
 def check_rejections(work):
     note = work / "AScii.txt"
     note.write_bytes(b"conflicts with the synthetic disc")
-    cli(work, "plan", "--fixture", "nero", str(note), reason="NAME_CONFLICT")
+    conflict = cli(work, "plan", "--fixture", "nero", str(note), reason="NAME_CONFLICT")
+    assert note.name in conflict["message"] and str(note) not in conflict["message"]
     unsupported = work / "名称😀.txt"
     unsupported.touch()
-    cli(work, "plan", "--fixture", "windows", str(unsupported), reason="UNSUPPORTED_NAME")
+    bad_name = cli(work, "plan", "--fixture", "windows", str(unsupported), reason="UNSUPPORTED_NAME")
+    assert unsupported.name in bad_name["message"] and str(unsupported) not in bad_name["message"]
     link = work / "link.txt"
     link.symlink_to(note)
     cli(work, "plan", "--fixture", "nero", str(link), reason="INVALID_INPUT")
@@ -360,6 +364,73 @@ def check_capacity_retry():
     print("PASS both terminal entry points return to file selection after insufficient space")
 
 
+def check_interactive_recovery(work):
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    good = work / "会议 记录.pdf"
+    good.touch()
+    invalid = work / "会议😀.pdf"
+    invalid.touch()
+    missing = work / "已移动.pdf"
+    disc = {"status": "inspected", "medium": "CD-R", "appendable": True, "free_blocks": 309248}
+    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024,
+               "free_blocks": disc["free_blocks"], "selected_names": [good.name]}
+
+    def prepare(paths):
+        if paths == ["old.iso"]:
+            raise DiscStatusError("DISC_CHANGED", "The disc changed before writing.")
+        input_manifest(paths, {})
+        return summary
+
+    def decline(_path, confirm, **_options):
+        assert not confirm(summary)
+        return {"status": "cancelled"}
+
+    def changed_after_confirmation(_path, confirm, **_options):
+        assert confirm(summary)
+        raise CliError("INPUT_CHANGED", "The selected files changed after confirmation.")
+
+    def run_terminal(args, responses, inspections, complete=decline):
+        with (mock.patch("cli.inspect_disc", side_effect=inspections) as inspect,
+              mock.patch("physical.prepare_selected", side_effect=prepare) as selected,
+              mock.patch("physical.append_once", side_effect=complete) as append,
+              mock.patch("physical._discard_unstarted", return_value=False),
+              mock.patch("cli.sys.stdin", Console(responses)),
+              mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80", "NO_COLOR": "1"}),
+              redirect_stdout(Console()), redirect_stderr(Console()) as terminal):
+            exit_code = cli_main(args)
+        return exit_code, terminal.getvalue(), inspect.call_count, selected.call_args_list, append.call_count
+
+    good_input = shlex.quote(str(good)) + "\n"
+    bad_inputs = "\n".join(("'unclosed", shlex.quote(str(invalid)), shlex.quote(str(missing)))) + "\n"
+    exit_code, output, checks, selections, reviews = run_terminal([], bad_inputs + good_input + "maybe\nn\n", [disc])
+    assert (exit_code, checks, reviews) == (0, 1, 1)
+    assert selections == [mock.call([str(path)]) for path in (invalid, missing, good)]
+    assert output.count("Drag files or folders") == 4 and output.count("Write to disc? [y/N]") == 2
+    for phrase in ("unmatched quote", invalid.name, missing.name, "Enter y or n."):
+        assert phrase in output
+
+    empty = DiscStatusError("NO_DISC", "No disc inserted.")
+    full = {**disc, "appendable": False, "reason": "DISC_FULL", "free_blocks": 0}
+    exit_code, output, checks, selections, reviews = run_terminal([], "y\ny\n" + good_input + "n\n", [empty, full, disc])
+    assert (exit_code, checks, reviews, selections) == (0, 3, 1, [mock.call([str(good)])])
+    assert "× No disc inserted." in output and output.count("Check the disc again? [y/N]") == 2
+    assert output.count("Drag files or folders") == output.count("Write to disc? [y/N]") == 1
+
+    exit_code, output, checks, selections, reviews = run_terminal(["old.iso"], "y\n" + good_input + "n\n", [disc])
+    assert (exit_code, checks, reviews) == (0, 1, 1)
+    assert selections == [mock.call(["old.iso"]), mock.call([str(good)])]
+    assert "Check the disc again? [y/N]" in output
+
+    exit_code, output, checks, selections, reviews = run_terminal(
+        [str(good)], "y\n" + good_input, [], complete=changed_after_confirmation)
+    assert (exit_code, checks, reviews, selections) == (1, 0, 1, [mock.call([str(good)])])
+    assert "changed after confirmation" in output and "Drag files or folders" not in output
+    print("PASS interactive selection, disc recheck, confirmation typo and post-confirmation stop")
+
+
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
@@ -372,3 +443,5 @@ if __name__ == "__main__":
     check_disc_display()
     check_review_and_results()
     check_capacity_retry()
+    with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
+        check_interactive_recovery(Path(folder))

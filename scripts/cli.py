@@ -24,16 +24,31 @@ from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 VERSION = "0.1.0-alpha.2.dev0"
 COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status"}
 
+SELECTION_HINTS = {
+    "INVALID_SELECTION": "Drag the files again to select them.",
+    "INVALID_INPUT": "Choose local files or folders.",
+    "INPUT_UNAVAILABLE": "Check access in Finder or download the file first.",
+    "INPUT_CHANGED": "Select the current files and try again.",
+    "NAME_CONFLICT": "Rename the selected item or leave it out.",
+    "UNSUPPORTED_NAME": "Rename the selected item or leave it out.",
+    "FILE_TOO_LARGE": "Choose a smaller file or split it into parts under 4 GiB.",
+    "NO_ADDITIONS": None,
+    "INSUFFICIENT_SPACE": "Use less data or a new disc.",
+}
+MEDIA_RECHECK = {
+    "NO_DRIVE", "NO_DISC", "DEVICE_BUSY", "UNRECOGNIZED_DISC", "DISC_CHANGED",
+    "DISC_CLOSED", "DISC_FULL", "READ_ONLY_MEDIA", "UNSUPPORTED_MEDIA",
+}
+
 HINTS = {
-    "NO_DRIVE": "Connect one USB optical drive to this Mac and run inspect again.",
-    "NO_DISC": "Insert the disc and wait for macOS to recognize it.",
-    "DEVICE_BUSY": "Wait for the drive to become idle before checking the disc again.",
+    **SELECTION_HINTS,
+    "NO_DRIVE": "Connect a USB optical drive.",
+    "NO_DISC": "Insert a disc and let the drive recognize it.",
+    "DEVICE_BUSY": "Wait for the drive to become idle.",
     "DEVICE_UNAVAILABLE": "Check the optical drive's USB connection and run inspect again.",
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
     "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
-    "INSUFFICIENT_SPACE": "Use less data or a new disc.",
-    "FILE_TOO_LARGE": "Select a smaller file or split it into parts under 4 GiB before adding it to a disc.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
     "READ_ONLY_MEDIA": "Use a writable CD-R or DVD-R for new files. Open the current disc in Finder if it mounts.",
@@ -43,13 +58,11 @@ HINTS = {
     "DISC_READ_FAILED": "Check the drive connection. Run inspect --history to check for readable earlier directories.",
     "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc within the supported format.",
     "DISC_CHANGED": "Return the original disc for readback, or inspect the current disc and create a new plan before writing.",
-    "INPUT_CHANGED": "Create a new plan with the current files.",
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
     "UNVERIFIED_TEST_DISC": "Use the dedicated test disc containing the built-in session A files.",
     "UNVERIFIED_DATA_DISC": "Use inspect --history to check the disc before creating another write plan.",
     "MISSING_XORRISO": "Install xorriso and make it available on your PATH. With Homebrew, run brew install xorriso.",
-    "INPUT_UNAVAILABLE": "Check the selected path and its permissions. For cloud files, download them first.",
     "UNMOUNT_FAILED": "Close apps using the disc and prepare a new plan.",
     "WRITE_WORKER_STOPPED": "The background task stopped before recording a result.",
 }
@@ -153,7 +166,8 @@ def emit_disc(result, ui, *, compact=False):
 
 
 def emit(result, json_output, *, compact=False):
-    hint = HINTS.get(result.get("reason"))
+    reason = result.get("reason")
+    hint = HINTS.get(reason)
     if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         verify = f"samedisc verify --plan {shlex.quote(str(result['plan_path']))}"
         if result["status"] == "awaiting_readback":
@@ -169,7 +183,7 @@ def emit(result, json_output, *, compact=False):
         if hint:
             report["hint"] = hint
         print(json.dumps(report, ensure_ascii=False))
-    elif result["status"] == "rejected" and result.get("reason") == "INSUFFICIENT_SPACE":
+    elif result["status"] == "rejected" and reason == "INSUFFICIENT_SPACE":
         ui = Terminal(sys.stderr)
         required = result["required_blocks"] * BLOCK
         available = result["free_blocks"] * BLOCK
@@ -182,6 +196,12 @@ def emit(result, json_output, *, compact=False):
         ui.status("Not enough disc space", "bad")
         ui.details(*amounts, emphasize_first=True)
         ui.details(hint)
+    elif result["status"] == "rejected" and (reason in SELECTION_HINTS or (compact and reason in MEDIA_RECHECK)):
+        ui = Terminal(sys.stderr)
+        ui.line()
+        ui.status(result["message"], "bad")
+        if hint:
+            ui.details(hint)
     elif result["status"] == "rejected":
         ui = Terminal(sys.stderr)
         ui.heading("Could not continue")
@@ -292,25 +312,52 @@ def require_confirmation_terminal():
         raise CliError("CONFIRMATION_REQUIRED", "Run SameDisc in a terminal to approve the exact write plan.")
 
 
+def ask_yes_no(question):
+    ui = Terminal(sys.stderr)
+    ui.line()
+    prompt = f"   {ui.style(ui.symbol('›', '>'), 'title')}  {ui.style(question + ' [y/N]', 'strong')} "
+    while True:
+        print(prompt, file=sys.stderr, end="", flush=True)
+        answer = sys.stdin.readline().strip().casefold()
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("", "n", "no"):
+            return False
+        ui.details("Enter y or n.")
+
+
 def confirm_write(summary):
     require_confirmation_terminal()
     emit_dedicated_summary(summary, sys.stderr)
-    ui = Terminal(sys.stderr)
-    ui.line()
-    print(f"   {ui.style(ui.symbol('›', '>'), 'title')}  {ui.style('Write to disc? [y/N]', 'strong')} ",
-          file=sys.stderr, end="", flush=True)
-    return sys.stdin.readline().strip().casefold() in ("y", "yes")
+    return ask_yes_no("Write to disc?")
 
 
-def run_burn(paths):
+def run_burn(paths, *, confirm=None):
     from physical import burn_selected
 
     require_confirmation_terminal()
-    return burn_selected(paths, confirm_write, preparing=Terminal(sys.stderr).temporary_notice("Preparing files"))
+    return burn_selected(paths, confirm if confirm is not None else confirm_write,
+                         preparing=Terminal(sys.stderr).temporary_notice("Preparing files"))
+
+
+def emit_rejection(error, json_output=False, *, compact=False):
+    details = error.details if isinstance(error, CliError) else {}
+    if isinstance(error, DiscStatusError):
+        if error.medium:
+            details["medium"] = error.medium
+        if error.drive:
+            details["drive"] = error.drive
+    emit({"status": "rejected", "reason": error.reason, "message": str(error), **details}, json_output, compact=compact)
 
 
 def burn_interactively(paths=None):
     ui = Terminal(sys.stderr)
+
+    def review(summary):
+        nonlocal review_started
+        review_started = True
+        return confirm_write(summary)
+
     while True:
         if paths is None:
             ui.line()
@@ -318,27 +365,42 @@ def burn_interactively(paths=None):
             print(f"   {ui.style(ui.symbol('›', '>'), 'title')} ", file=sys.stderr, end="", flush=True)
             try:
                 paths = shlex.split(sys.stdin.readline())
-            except ValueError as error:
-                raise CliError("USAGE", "The paths have an unmatched quote or escape. Drag the files again to select them.") from error
+            except ValueError:
+                emit_rejection(CliError("INVALID_SELECTION", "The file paths have an unmatched quote or escape."))
+                continue
             if not paths:
                 return None
             paths = [os.path.expanduser(path) for path in paths]
+        review_started = False
         try:
-            return run_burn(paths)
-        except CliError as error:
-            if error.reason != "INSUFFICIENT_SPACE":
+            return run_burn(paths, confirm=review)
+        except (CliError, DiscStatusError) as error:
+            can_recheck = error.reason in MEDIA_RECHECK
+            if review_started or (error.reason not in SELECTION_HINTS and not can_recheck):
                 raise
-            emit({"status": "rejected", "reason": error.reason, "message": str(error), **error.details}, False)
+            emit_rejection(error, compact=True)
+            if can_recheck and (not ask_yes_no("Check the disc again?") or not inspect_for_selection(False)):
+                return None
             paths = None
 
 
-def browse_disc(json_output):
+def inspect_for_selection(json_output):
     interactive = not json_output and sys.stdin.isatty() and sys.stdout.isatty()
-    report = inspect_disc(accept_blank=True, include_paths=interactive, allow_read_only=True)
-    emit(report, json_output, compact=interactive)
-    if not interactive or not report["appendable"]:
-        return None
-    return burn_interactively()
+    while True:
+        try:
+            report = inspect_disc(accept_blank=True, include_paths=interactive, allow_read_only=True)
+        except DiscStatusError as error:
+            if not interactive or error.reason not in MEDIA_RECHECK:
+                raise
+            emit_rejection(error, compact=True)
+            reason = error.reason
+        else:
+            emit(report, json_output, compact=interactive)
+            if interactive and report["appendable"]:
+                return True
+            reason = report.get("reason")
+        if not interactive or reason not in MEDIA_RECHECK or not ask_yes_no("Check the disc again?"):
+            return False
 
 
 def main(argv=None):
@@ -349,18 +411,19 @@ def main(argv=None):
         argv = ["burn", *argv]
     try:
         if dashboard:
-            result = browse_disc(json_output)
+            result = burn_interactively() if inspect_for_selection(json_output) else None
         else:
             args = arguments().parse_args(argv)
             result = execute_command(args)
     except KeyboardInterrupt:
         emit({"status": "cancelled", "reason": "CANCELLED"}, json_output)
         return 130
-    except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
+    except (CliError, DiscStatusError, JolietNameError) as error:
+        emit_rejection(error, json_output)
+        return 2 if error.reason == "USAGE" else 1
+    except (InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
-        if isinstance(error, (CliError, DiscStatusError, JolietNameError)):
-            reason, message = error.reason, str(error)
-        elif isinstance(error, InvalidImage):
+        if isinstance(error, InvalidImage):
             reason, message = "IMAGE_VALIDATION_FAILED", str(error)
         elif isinstance(error, FileNotFoundError) and error.filename == "xorriso":
             reason, message = "MISSING_XORRISO", "SameDisc needs xorriso to prepare the files for writing."
@@ -368,14 +431,8 @@ def main(argv=None):
             reason, message = "WORKSPACE_FULL", "This Mac ran out of space for the plan or image."
         else:
             reason, message = "COMMAND_FAILED", "SameDisc could not complete the operation. Check the inputs and drive."
-        details = error.details if isinstance(error, CliError) else {}
-        if isinstance(error, DiscStatusError):
-            if error.medium:
-                details["medium"] = error.medium
-            if error.drive:
-                details["drive"] = error.drive
-        emit({"status": "rejected", "reason": reason, "message": message, **details}, json_output)
-        return 2 if reason == "USAGE" else 1
+        emit({"status": "rejected", "reason": reason, "message": message}, json_output)
+        return 1
     if result is None:
         return 0
     emit(result, json_output)

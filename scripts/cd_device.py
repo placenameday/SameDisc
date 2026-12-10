@@ -101,9 +101,9 @@ def _selected_media(*, cd_only=False, allow_read_only=False):
     state = status[0].find("deviceStatus")
     media = state.find("mediaInfo")
     if state.find("mediaIsInTransition") is not None or state.find("mediaIsBusy") is not None:
-        raise DiscStatusError("DEVICE_BUSY", "The optical drive is busy. Try again when it is idle.")
+        raise DiscStatusError("DEVICE_BUSY", "The optical drive is busy.")
     if state.find("mediaIsPresent") is None:
-        raise DiscStatusError("NO_DISC", "Insert a disc and try again.", drive=model)
+        raise DiscStatusError("NO_DISC", "No disc inserted.", drive=model)
     if media is None:
         raise DiscStatusError("UNRECOGNIZED_DISC", "The drive did not identify the inserted disc.")
     media_type = media.find("mediaType").get("value")

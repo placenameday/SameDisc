@@ -36,7 +36,7 @@ def file_state(path, *, private=False, max_bytes=None):
         if private and (before.st_uid != os.getuid() or before.st_mode & 0o077):
             raise CliError("INVALID_PLAN", "The plan and synthetic image must be private to their owner.")
         if max_bytes is not None and before.st_size > max_bytes:
-            raise CliError("FILE_TOO_LARGE", "One input file exceeds the supported ISO9660/Joliet file size (4 GiB minus one byte).")
+            raise CliError("FILE_TOO_LARGE", f"{Path(path).name!r} is too large for a single file on this disc.")
         digest = file_digest(handle, "sha256").hexdigest()
         after = os.fstat(handle.fileno())
         if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
@@ -54,14 +54,17 @@ def input_manifest(paths, original):
     directories = set()
 
     def visit(source, target):
-        check_name(source.name)
+        try:
+            check_name(source.name)
+        except JolietNameError as error:
+            raise CliError(error.reason, f"Windows-compatible discs cannot use this name: {target!r}.") from error
         mode = source.lstat().st_mode
         directory = stat.S_ISDIR(mode)
         if not directory and not stat.S_ISREG(mode):
-            raise CliError("INVALID_INPUT", f"Select regular files or directories: {str(source)!r}")
+            raise CliError("INVALID_INPUT", f"{target!r} is not a regular file or folder.")
         key = path_key(target)
         if key in known and (not directory or known[key] != (target, True)):
-            raise CliError("NAME_CONFLICT", f"This name conflicts with another disc path: {target!r}")
+            raise CliError("NAME_CONFLICT", f"The name {target!r} is already in use.")
         known[key] = (target, directory)
         if directory:
             directories.add(target)
@@ -79,7 +82,7 @@ def input_manifest(paths, original):
             name = Path(error.filename).name if error.filename else source.name
             raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error
     if not files and not (directories - original.keys()):
-        raise CliError("NO_ADDITIONS", "Select a new file or directory to append.")
+        raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
     return files, sorted(directories)
 
 
