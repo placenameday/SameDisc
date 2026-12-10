@@ -6,6 +6,11 @@ from statistics import median
 from time import monotonic
 
 
+RECENT_WRITES = 20
+TIMING_GROUPS = 64
+AVERAGE_WINDOW = 8
+
+
 def remaining_seconds(estimate, now=None):
     if estimate is None:
         return None
@@ -39,14 +44,68 @@ class TransferRate:
 
 
 def _usable_sample(sample):
-    return isinstance(sample, dict) and all(
-        type(sample.get(field)) in (int, float) and 0 < sample[field] <= limit
-        for field, limit in (("blocks", 10_000_000), ("closing", 86_400), ("readback", 86_400))
-    )
+    return (isinstance(sample, dict) and type(sample.get("blocks")) is int and 0 < sample["blocks"] <= 10_000_000
+            and all(type(sample.get(field)) in (int, float) and 0 < sample[field] <= 86_400
+                    for field in ("closing", "readback")))
+
+
+def _usable_record(record):
+    return _usable_sample(record) and isinstance(record.get("key"), str)
+
+
+class WriteTimingHistory:
+    def __init__(self, saved):
+        self.recent = []
+        self.averages = []
+        if isinstance(saved, list):
+            # Seed the averages once from the previous format's retained samples.
+            for record in saved[-RECENT_WRITES:]:
+                if _usable_record(record):
+                    self.record(record["key"], record)
+        elif isinstance(saved, dict) and saved.get("version") == 1:
+            recent = saved.get("recent")
+            averages = saved.get("averages")
+            if isinstance(recent, list):
+                self.recent = [record for record in recent[-RECENT_WRITES:] if _usable_record(record)]
+            if isinstance(averages, list):
+                self.averages = [record for record in averages[-TIMING_GROUPS:] if _usable_record(record)
+                                 and type(record.get("count")) is int and record["count"] > 0]
+
+    def record(self, key, sample):
+        blocks = sample["blocks"]
+        band = 1 << (blocks.bit_length() - 1)
+        self.recent.append({"key": key, "blocks": blocks, "closing": sample["closing"], "readback": sample["readback"]})
+        self.recent = self.recent[-RECENT_WRITES:]
+        closing = sample["closing"]
+        # Normalize each readback to the lower bound of its size band before averaging.
+        readback = sample["readback"] * band / blocks
+        previous = next((item for item in reversed(self.averages) if item["key"] == key and item["blocks"] == band), None)
+        if previous is None:
+            count = 1
+        else:
+            count = previous["count"] + 1
+            weight = 1 / min(count, AVERAGE_WINDOW)
+            closing = previous["closing"] + weight * (closing - previous["closing"])
+            readback = previous["readback"] + weight * (readback - previous["readback"])
+            self.averages.remove(previous)
+        self.averages.append({"key": key, "blocks": band, "closing": closing, "readback": readback, "count": count})
+        self.averages = self.averages[-TIMING_GROUPS:]
+
+    def estimator(self, key, blocks):
+        recent = (record for record in self.recent if record["key"] == key)
+        # Use the nearest populated size band for this drive and media, preferring a recent match on ties.
+        band = blocks.bit_length()
+        averages = (item for item in reversed(self.averages) if item["key"] == key
+                    and abs(item["blocks"].bit_length() - band) <= 1)
+        average = min(averages, key=lambda item: abs(item["blocks"].bit_length() - band), default=None)
+        return WriteEstimate(blocks, recent, average=average)
+
+    def data(self):
+        return {"version": 1, "recent": self.recent, "averages": self.averages}
 
 
 class WriteEstimate:
-    def __init__(self, blocks=0, history=()):
+    def __init__(self, blocks=0, history=(), *, average=None):
         self.blocks = blocks
         self.starts = {}
         self.writing = TransferRate()
@@ -54,7 +113,9 @@ class WriteEstimate:
         comparable = [sample for sample in history
                       if _usable_sample(sample) and blocks / 4 <= sample["blocks"] <= blocks * 4][-5:]
         self.baseline = None
-        if comparable:
+        if len(comparable) < 3 and average is not None:
+            self.baseline = (average["closing"], average["readback"] * blocks / average["blocks"])
+        elif comparable:
             self.baseline = (median(sample["closing"] for sample in comparable),
                              median(sample["readback"] * blocks / sample["blocks"] for sample in comparable))
 

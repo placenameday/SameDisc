@@ -20,7 +20,7 @@ from cli_plan import CliError, read_private_json
 from iso9660 import InvalidImage
 from joliet_names import JolietNameError
 import physical
-from progress_eta import WriteEstimate, remaining_seconds
+from progress_eta import WriteEstimate, WriteTimingHistory, remaining_seconds
 
 
 WORKER_ENTRY = """
@@ -83,9 +83,7 @@ def _history(path, plan):
         records = read_private_json(path)
     except (CliError, OSError):
         records = []
-    if not isinstance(records, list):
-        records = []
-    return key, [item for item in records[-20:] if isinstance(item, dict)]
+    return key, WriteTimingHistory(records)
 
 
 def _elapsed(started_at):
@@ -237,8 +235,8 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
         if plan["plan_id"] != plan_id:
             raise CliError("PLAN_CHANGED", "The approved plan changed before writing.")
         history_path = physical._application_root() / "write-timings.json"
-        history_key, records = _history(history_path, plan)
-        progress.estimator = WriteEstimate(plan["image_blocks"], (item for item in records if item.get("key") == history_key))
+        history_key, history = _history(history_path, plan)
+        progress.estimator = history.estimator(history_key, plan["image_blocks"])
         result = physical._write_confirmed(plan_path, plan, lock_fd, progress, wait_for_disc=wait == "1")
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
@@ -261,7 +259,8 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
     if result["status"] == "verified" and result.get("native_exit") == 0:
         if sample := progress.estimator.completed_sample(monotonic()):
             try:
-                _save(history_path, [*records[-19:], {"key": history_key, **sample}], durable=True)
+                history.record(history_key, sample)
+                _save(history_path, history.data(), durable=True)
             except OSError:
                 pass
     return 0

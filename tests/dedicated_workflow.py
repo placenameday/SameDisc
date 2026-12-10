@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 from dataclasses import replace
 from io import StringIO
 import json
+from math import isclose
 import os
 from pathlib import Path
 import shutil
@@ -23,7 +24,7 @@ from cli_plan import CliError
 import dedicated_cd
 from fixture_disc import FREE_BLOCKS, NEXT_LBA, make_disc, raw_sector, read_disc
 import physical
-from progress_eta import WriteEstimate, remaining_seconds
+from progress_eta import WriteEstimate, WriteTimingHistory, remaining_seconds
 from terminal_ui import ProgressLine
 import write_worker
 
@@ -383,7 +384,9 @@ if input() == 'yes':
             (work / "finish-readback").touch()
             wait_for(lambda: status()["status"] == "verified")
             assert status()["percent"] == 100 and status()["remaining_seconds"] == 0
-            wait_for(lambda: len(write_worker._history(history_path, {"disc": {}})[1]) == 2)
+            wait_for(lambda: len(write_worker._history(history_path, {"disc": {}})[1].recent) == 2)
+            saved = write_worker.read_private_json(history_path)
+            assert saved["version"] == 1 and saved["averages"][0]["count"] == 2
             assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
     finally:
         if master is not None:
@@ -423,6 +426,32 @@ def test_write_estimate():
     assert calibrated.observe("Reading back", 100, 48) is None
     assert calibrated.completed_sample(50) == {"blocks": 200, "closing": 10, "readback": 20}
     print("PASS ETA learns from comparable writes and measured progress, then expires when stale")
+
+
+def test_timing_history():
+    rare, frequent, unknown = "a" * 64, "b" * 64, "c" * 64
+    history = WriteTimingHistory([{"key": rare, "blocks": 100, "closing": 20, "readback": 20},
+                                  {"key": rare, "blocks": 120, "closing": 40, "readback": 36}])
+    for _ in range(20):
+        history.record(frequent, {"blocks": 100, "closing": 8, "readback": 8})
+    assert [record["key"] for record in history.recent] == [frequent] * 20
+    history = WriteTimingHistory(history.data())
+    assert history.estimator(rare, 100).baseline == (30, 25)
+    assert history.estimator(rare, 128).baseline == (30, 32)
+    assert history.estimator(rare, 512).baseline is None
+    assert history.estimator(unknown, 100).baseline is None
+
+    history.record(rare, {"blocks": 100, "closing": 60, "readback": 45})
+    closing, readback = history.estimator(rare, 100).baseline
+    assert closing == 40 and isclose(readback, (20 + 30 + 45) / 3)
+    history.record(rare, {"blocks": 100, "closing": 900, "readback": 70})
+    history.record(rare, {"blocks": 100, "closing": 90, "readback": 50})
+    assert history.estimator(rare, 100).baseline == (90, 50)
+
+    history.record(frequent, {"blocks": 100, "closing": 48, "readback": 8})
+    assert history.averages[-1]["closing"] == 13
+    assert history.estimator(frequent, 100).baseline == (8, 8)
+    print("PASS rare ETA categories survive recent sample eviction; averages update and recent medians take priority")
 
 
 def test_first_session(work):
@@ -636,6 +665,7 @@ def test_default_burn(work):
 
 if __name__ == "__main__":
     test_write_estimate()
+    test_timing_history()
     with TemporaryDirectory(prefix="samedisc-close-test-") as folder:
         test_terminal_close(Path(folder))
     with mock.patch.object(write_worker, "run_confirmed", side_effect=run_inline):
