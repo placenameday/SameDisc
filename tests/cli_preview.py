@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unicodedata import east_asian_width
 from unittest import mock
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
+from cli import emit_disc
 from fixture_disc import read_disc
 from terminal_ui import ProgressLine, Terminal
 
@@ -201,6 +203,50 @@ def check_terminal_output():
     print("PASS terminal hierarchy, CJK tree, in-place progress, NO_COLOR and plain-text rendering")
 
 
+def check_disc_display():
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    folder = "历史会议文件" * 12
+    english_name = "Meeting minutes and supporting materials " * 4 + "v12.docx"
+    chinese_name = "中文会议资料汇总" * 12 + "版本07.pdf"
+    report = {"status": "inspected", "medium": "CD-R", "appendable": True, "recorded_sessions": 2,
+              "recorded_blocks": 25 * 512, "next_writable_lba": 40 * 512, "free_blocks": 120 * 512,
+              "directory_listing": [(folder, True, 0), (f"{folder}/{chinese_name}", False, 24),
+                                    (english_name, False, 42), ("short.txt", False, 1)]}
+
+    def render(columns=80, **changes):
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": str(columns), "NO_COLOR": "1"}):
+            stream = Console()
+            emit_disc({**report, **changes}, Terminal(stream))
+            return stream.getvalue()
+
+    dashboard = render()
+    assert "Space     ━━━━━─────────────  40.0 MiB used · 120.0 MiB writable" in dashboard
+    assert "版本07.pdf  24 B" in dashboard and "v12.docx  42 B" in dashboard and "short.txt  1 B" in dashboard
+    assert dashboard.count("…") == 3
+    assert all(name not in dashboard for name in (folder, english_name, chinese_name))
+    lines = dashboard.splitlines()
+    english_row = next(line for line in lines if "v12.docx" in line)
+    assert len(english_row) - len("   ├─ ") - len("  42 B") == 48
+
+    narrow = render(36)
+    rows = [line for line in narrow.splitlines() if any(marker in line for marker in ("─", ".pdf", ".docx"))]
+    assert all(sum(2 if east_asian_width(char) in ("W", "F") else 1 for char in row) < 36 for row in rows)
+    assert "40.0 MiB used" in narrow and "120.0 MiB writable" in narrow and "━━━━━" in narrow
+
+    blank = render(blank=True, recorded_sessions=0, recorded_blocks=0, next_writable_lba=0, directory_listing=[])
+    assert "──────────────────  0 B used · 120.0 MiB writable" in blank
+    full = render(appendable=False, reason="DISC_FULL", free_blocks=0)
+    assert "━━━━━━━━━━━━━━━━━━  40.0 MiB used · 0 B writable" in full
+    closed = render(appendable=False, reason="DISC_CLOSED", next_writable_lba=None)
+    assert "25.0 MiB recorded · 0 B writable" in closed and "━" not in closed
+    unknown = render(appendable=False, reason="NO_WRITABLE_SPACE", next_writable_lba=None, free_blocks=None)
+    assert "25.0 MiB recorded · Writable unknown" in unknown and "━" not in unknown
+    print("PASS disc overview limits long names by display width and combines recorded and writable space")
+
+
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
@@ -210,3 +256,4 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="samedisc-bundle-test-") as folder:
         check_bundle(Path(folder))
     check_terminal_output()
+    check_disc_display()

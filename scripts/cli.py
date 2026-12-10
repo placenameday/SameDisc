@@ -108,7 +108,6 @@ def emit_disc(result, ui):
     ui.status(state, "good" if result["appendable"] else "warning")
 
     drive = f"Synthetic {result['fixture']} source" if "fixture" in result else result.get("drive") or "Optical drive"
-    available = result["free_blocks"]
     rows = [("Drive", drive), ("Media", result["medium"])]
     if "recorded_sessions" in result:
         rows.append(("Sessions", f"{result['recorded_sessions']} recorded"))
@@ -116,12 +115,22 @@ def emit_disc(result, ui):
         rows.append(("Latest", f"Session {result['session']}"))
     if "files" in result:
         rows.append(("Files", result["files"]))
-    if "recorded_blocks" in result:
-        rows.append(("Recorded", byte_size(result["recorded_blocks"] * BLOCK)))
-    rows.append(("Free", "Unknown" if available is None else byte_size(available * BLOCK)))
     if "source_format" in result:
         rows.append(("Format", " / ".join([*result["filesystems"], result["source_format"]])))
     ui.rows(*rows)
+
+    reason = result.get("reason")
+    writable = 0 if reason in ("DISC_CLOSED", "READ_ONLY_MEDIA") else result["free_blocks"]
+    recorded = result.get("recorded_blocks")
+    next_address = result.get("next_writable_lba")
+    used = None
+    if next_address is not None and (result["appendable"] or reason == "DISC_FULL"):
+        # The space before the next writable address includes gaps between sessions.
+        used = max(next_address, recorded or 0)
+    ui.disc_space(used=None if used is None else used * BLOCK,
+                  recorded=None if recorded is None else recorded * BLOCK,
+                  free=None if writable is None else writable * BLOCK,
+                  label_width=max(len(label) for label, _ in rows))
 
     if listing := result.get("directory_listing"):
         ui.section("Files on disc")

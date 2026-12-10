@@ -3,14 +3,46 @@
 from collections import defaultdict
 import os
 import shutil
+from unicodedata import category, east_asian_width
 
 
 TONES = {"title": "1;36", "good": "1;32", "warning": "1;33", "bad": "1;31", "muted": "2", "strong": "1"}
+DISC_NAME_COLUMNS = 48
 
 
 def text_value(value):
     value = str(value)
     return value if value.isprintable() else repr(value)
+
+
+def _shorten_disc_name(name, limit, ellipsis):
+    label = text_value(name)
+    widths = [0 if category(char) in ("Mn", "Me") else 2 if east_asian_width(char) in ("F", "W") else 1
+              for char in label]
+    if sum(widths) <= limit:
+        return label
+
+    # Leave the beginning and ending visible, including common extensions and version numbers.
+    remaining = limit - 1
+    tail_budget = min(14, remaining // 3)
+    dot = label.rfind(".")
+    if 0 < dot < len(label) - 1:
+        extension_width = sum(widths[dot:])
+        if extension_width <= min(10, remaining - 2):
+            tail_budget = max(tail_budget, extension_width)
+    tail = len(label)
+    while tail > 0 and widths[tail - 1] <= tail_budget:
+        tail -= 1
+        tail_budget -= widths[tail]
+    while tail < len(label) and widths[tail] == 0:
+        tail += 1
+
+    head_budget = remaining - sum(widths[tail:])
+    head = 0
+    while head < tail and widths[head] <= head_budget:
+        head_budget -= widths[head]
+        head += 1
+    return label[:head] + ellipsis + label[tail:]
 
 
 def byte_size(size):
@@ -72,13 +104,46 @@ class Terminal:
         self.line(" " + self.style(f"{marker}  {text_value(message)}", tone))
 
     def bar(self, percent, width=18):
-        filled = percent * width // 100
+        return self._bar(percent * width // 100, width)
+
+    def _bar(self, filled, width):
         fill = self.symbol("━", "=") * filled
         rest = self.symbol("─", "-") * (width - filled)
         return f"{self.style(fill, 'title')}{self.style(rest, 'muted')}"
 
+    def disc_space(self, *, used, recorded, free, label_width):
+        prefix = "   " + self.style("Space".ljust(label_width), "muted") + "  "
+        indent = " " * (label_width + 5)
+        separator = self.symbol(" · ", " / ")
+        occupied = f"{byte_size(used)} used" if used is not None else None
+        if occupied is None and recorded is not None:
+            occupied = f"{byte_size(recorded)} recorded"
+        available = "Writable unknown" if free is None else f"{byte_size(free)} writable"
+        parts = [occupied, available] if occupied else [available]
+        legend = separator.join(parts)
+
+        width = self.width - 1 - len(indent)
+        if used is not None and free is not None and used + free > 0:
+            bar_width = max(1, min(18, width))
+            total = used + free
+            filled = (used * bar_width + total // 2) // total
+            if used and free and bar_width > 1:
+                filled = min(bar_width - 1, max(1, filled))
+            bar = self._bar(filled, bar_width)
+            if bar_width + 2 + len(legend) <= width:
+                self.line(prefix + bar + "  " + legend)
+                return
+            self.line(prefix + bar)
+            prefix = indent
+        if len(legend) <= width or len(parts) == 1:
+            self.line(prefix + legend)
+        else:
+            self.line(prefix + parts[0])
+            self.line(indent + parts[1])
+
     def directory(self, listing):
         children = defaultdict(list)
+        ellipsis = self.symbol("…", ".")
         for path, is_dir, size in listing:
             parent, _, name = path.rpartition("/")
             children[parent].append((path, name, is_dir, size))
@@ -88,8 +153,12 @@ class Terminal:
             for index, (path, name, is_dir, size) in enumerate(entries):
                 last = index == len(entries) - 1
                 joint = self.symbol("└─", "`-") if last else self.symbol("├─", "|-")
-                suffix = "/" if is_dir else "  " + self.style(byte_size(size), "muted")
-                self.line(f"   {indent}{self.style(joint, 'muted')} {text_value(name)}{suffix}")
+                size_label = "" if is_dir else byte_size(size)
+                suffix_width = 1 if is_dir else 2 + len(size_label)
+                limit = max(1, min(DISC_NAME_COLUMNS, self.width - 1 - len(indent) - 6 - suffix_width))
+                label = _shorten_disc_name(name, limit, ellipsis)
+                suffix = "/" if is_dir else "  " + self.style(size_label, "muted")
+                self.line(f"   {indent}{self.style(joint, 'muted')} {label}{suffix}")
                 if is_dir:
                     branch(path, indent + ("   " if last else self.symbol("│  ", "|  ")))
 
