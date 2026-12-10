@@ -2,6 +2,8 @@
 
 当前开发版支持单层 DVD-R 的实验流程，文件系统使用 ISO9660 + Joliet。离线已经走通首刻、两次追加和读回。首个实盘目标是测到 Mac 实际写入地址和是否保持开放，再确认 Windows 资源管理器能打开全部文件、Nero 能接着刻。
 
+新数据 DVD 优先验证纯 UDF。当前待解决的是第一次续刻后 Finder 是否会自动打开最新区段。合成镜像已经证明新 UDF 目录能引用原位置的旧文件，纯 UDF 多区段的默认挂载仍待实体盘验证。切换默认格式前，需要确认 Windows 读取、Nero 续刻、中文路径与文件校验均通过，并保持盘可追加。 [GitHub issue #1](https://github.com/placenameday/SameDisc/issues/1)
+
 ## 第一张 · SameDisc 首刻
 
 1. 插入一张空白的单层 4.7 GB DVD-R，把 USB 光驱交给 Mac。运行 `./samedisc inspect --json`。预期介质为 `DVD-R`、原因为 `BLANK_DISC`。若类型、连接或状态有异常，先做只读检查。
