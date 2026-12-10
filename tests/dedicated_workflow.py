@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import termios
+from time import monotonic, sleep
 from unittest import mock
 
 from offline_sessions import BLOCK, append_image, read_image
@@ -22,6 +24,12 @@ import dedicated_cd
 from fixture_disc import FREE_BLOCKS, NEXT_LBA, make_disc, raw_sector, read_disc
 import physical
 from terminal_ui import ProgressLine
+import write_worker
+
+
+def run_inline(plan_path, plan, progress, *, wait_for_disc):
+    with physical._drive_lock() as lock_fd:
+        return physical._write_confirmed(plan_path, plan, lock_fd, progress, wait_for_disc=wait_for_disc)
 
 
 class FileDrive:
@@ -266,6 +274,103 @@ os.write(1, b'Preparing track 1 ... [**  ] 12%\r'
           " with one writer launch that survives Ctrl-C")
 
 
+def test_terminal_close(work):
+    # Use the production launcher, lock and saved status, with all media operations replaced in the child.
+    simulated_worker = r"""
+import sys
+sys.path[:0] = sys.argv[1:3]
+from pathlib import Path
+import os, signal, subprocess, time
+import physical, write_worker
+
+root = Path(sys.argv[3]).parent
+image = root / 'session.iso'
+plan = {'plan_id': 'a' * 64, 'kind': physical.FIRST_DATA_PLAN_KIND, 'disc': {},
+        'image_blocks': 1, 'image_sha256': 'b' * 64}
+physical._load_ready = lambda _: plan
+physical._check_ready = lambda *_: image
+physical._require_same_disc = lambda _: None
+physical._ensure_one_usb_drive = lambda _: None
+physical.file_state = lambda *_, **__: (physical.BLOCK, plan['image_sha256'])
+
+def burn(path, lock_fd, progress):
+    assert os.getsid(0) == os.getpid()
+    assert not any(os.isatty(fd) for fd in range(3))
+    assert path == image
+    os.fstat(lock_fd)
+    with (root / 'burn-started').open('x'):
+        pass
+    progress.show('Writing data', 42)
+    deadline = time.monotonic() + 10
+    while not (root / 'finish-write').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.03)
+    return subprocess.CompletedProcess([], 0)
+
+def readback(path, plan, *, native_exit, write_reason, progress):
+    assert native_exit == 0
+    with (root / 'readback-done').open('x'):
+        pass
+    return {'status': 'verified', 'plan_id': plan['plan_id'], 'plan_path': str(path),
+            'files': 1, 'session': 1, 'free_blocks': 100}
+
+physical._burn_image = burn
+physical._readback_status = readback
+raise SystemExit(write_worker.worker_main(*sys.argv[3:]))
+"""
+    observer = r"""
+import fcntl, sys, termios
+from pathlib import Path
+import physical, write_worker
+from terminal_ui import ProgressLine
+
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+write_worker.WORKER_ENTRY = sys.argv[2]
+if input() == 'yes':
+    write_worker.run_confirmed(Path(sys.argv[1]), {'plan_id': 'a' * 64}, ProgressLine(sys.stderr), wait_for_disc=True)
+"""
+
+    def wait_for(check):
+        deadline = monotonic() + 5
+        while not check():
+            assert monotonic() < deadline, "detached write did not reach the expected state"
+            sleep(0.03)
+
+    def status(expected, percent=None):
+        with redirect_stdout(StringIO()) as output:
+            cli.main(["status", "--json"])
+        state = json.loads(output.getvalue())
+        return state["status"] == expected and state.get("percent") == percent
+
+    home = work / "home"
+    modules = Path(physical.__file__).resolve().parent
+    module_path = os.pathsep.join(map(str, (modules, modules.parent / "fixtures")))
+    master, slave = os.openpty()
+    controller = subprocess.Popen([sys.executable, "-c", observer, str(work / "ready.json"), simulated_worker],
+                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                                  env={**os.environ, "HOME": str(home), "PYTHONPATH": module_path})
+    os.close(slave)
+    try:
+        os.write(master, b"yes\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            wait_for(lambda: status("write_in_progress", 42))
+            os.close(master)
+            master = None
+            assert controller.wait(timeout=5) == -signal.SIGHUP
+            assert status("write_in_progress", 42)
+            with mock.patch("physical._load_ready", return_value={"plan_id": "a" * 64}):
+                assert physical.verify_plan(work / "ready.json")["status"] == "write_in_progress"
+            (work / "finish-write").touch()
+            wait_for(lambda: status("verified"))
+            assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
+    finally:
+        if master is not None:
+            os.close(master)
+        (work / "finish-write").touch(exist_ok=True)
+        controller.wait(timeout=5)
+    print("PASS closing a real PTY kills the observer; one simulated write and readback still finish")
+
+
 def test_first_session(work):
     drive = FileDrive(work, "nero")
     drive_info = drive.snapshot()[0]["drive"]
@@ -476,24 +581,27 @@ def test_default_burn(work):
 
 
 if __name__ == "__main__":
-    for selected in ("nero", "windows"):
+    with TemporaryDirectory(prefix="samedisc-close-test-") as folder:
+        test_terminal_close(Path(folder))
+    with mock.patch.object(write_worker, "run_confirmed", side_effect=run_inline):
+        for selected in ("nero", "windows"):
+            with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+                workflow(Path(folder), selected)
         with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-            workflow(Path(folder), selected)
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        workflow(Path(folder), "nero", uncertain=True)
-        print("PASS indeterminate native write consumes the plan and cannot be retried")
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        workflow(Path(folder), "nero", abort_before_write=True)
-        print("PASS post-claim rejection never starts the writer and verify never opens the drive")
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        workflow(Path(folder), "nero", native_exit=1)
-        print("PASS native failure exit code survives readback without raw diagnostics")
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        test_interrupt(Path(folder), terminal=True)
-        test_interrupt(Path(folder), terminal=False)
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        test_first_session(Path(folder))
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        test_failed_media(Path(folder))
-    with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
-        test_default_burn(Path(folder))
+            workflow(Path(folder), "nero", uncertain=True)
+            print("PASS indeterminate native write consumes the plan and cannot be retried")
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            workflow(Path(folder), "nero", abort_before_write=True)
+            print("PASS post-claim rejection never starts the writer and verify never opens the drive")
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            workflow(Path(folder), "nero", native_exit=1)
+            print("PASS native failure exit code survives readback without raw diagnostics")
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            test_interrupt(Path(folder), terminal=True)
+            test_interrupt(Path(folder), terminal=False)
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            test_first_session(Path(folder))
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            test_failed_media(Path(folder))
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            test_default_burn(Path(folder))

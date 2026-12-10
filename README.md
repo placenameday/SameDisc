@@ -33,6 +33,8 @@ samedisc '/路径/会议 资料.pdf'
 
 交互终端用目录树显示盘上文件。写入、等待光盘和读回共用一行进度。系统没有报告写入百分比时，显示已用时间。设置 `NO_COLOR=1` 可以关闭颜色。
 
+刻录开始后，写入与校验在独立进程中完成。误关终端后，重新打开终端运行 `samedisc status`，即可查看最近一次刻录的进度或结果。刻录期间请让 Mac 和光驱保持通电、连接。
+
 ```sh
 samedisc inspect
 samedisc inspect --history

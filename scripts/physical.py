@@ -215,22 +215,12 @@ def burn_selected(paths, confirm):
     path = Path(prepared["plan_path"])
     with ProgressLine(sys.stderr) as progress:
         try:
-            result = append_once(path, confirm, progress=progress)
+            result = append_once(path, confirm, progress=progress, wait_for_disc=True)
         except (KeyboardInterrupt, CliError, InvalidImage, OSError, subprocess.SubprocessError):
             _discard_unstarted(path, prepared)
             raise
-        if result["status"] == "cancelled" and _discard_unstarted(path, prepared):
+        if result["status"] in ("cancelled", "rejected") and _discard_unstarted(path, prepared):
             result.pop("plan_path")
-        # macOS can briefly report busy or no media while the written disc is being rediscovered.
-        if result["status"] == "awaiting_readback":
-            progress.show("Waiting for disc")
-        deadline = monotonic() + READBACK_GRACE_SECONDS
-        try:
-            while result["status"] == "awaiting_readback" and monotonic() < deadline:
-                sleep(2)
-                result = verify_plan(path, progress=progress)
-        except KeyboardInterrupt:
-            return {**result, "reason": "READBACK_INTERRUPTED"}
         return result
 
 
@@ -508,7 +498,9 @@ def _progress_scope(existing):
     return ProgressLine(sys.stderr) if existing is None else nullcontext(existing)
 
 
-def append_once(plan_path, confirm, *, progress=None):
+def append_once(plan_path, confirm, *, progress=None, wait_for_disc=False):
+    from write_worker import run_confirmed
+
     plan = _load_ready(plan_path)
     _ensure_unused(plan)
     _check_ready(plan_path, plan)
@@ -517,24 +509,31 @@ def append_once(plan_path, confirm, *, progress=None):
     if not confirm(summary):
         return {"status": "cancelled", "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
 
-    with _drive_lock() as lock_fd, _progress_scope(progress) as display:
-        _ensure_unused(plan)
-        image = _check_ready(plan_path, plan)
-        disc = plan["disc"]
-        _ensure_one_usb_drive(disc)
-        if plan["kind"] not in FIRST_KINDS:
-            try:
-                subprocess.run(["/usr/sbin/diskutil", "unmountDisk", "/dev/" + disc["device"]],
-                               capture_output=True, check=True, timeout=30)
-            except (OSError, subprocess.SubprocessError) as error:
-                raise CliError("UNMOUNT_FAILED", "macOS could not unmount the approved disc for writing.") from error
-        _require_same_disc(disc)
+    with _progress_scope(progress) as display:
+        return run_confirmed(plan_path, plan, display, wait_for_disc=wait_for_disc)
+
+
+def _write_confirmed(plan_path, plan, lock_fd, display, *, wait_for_disc):
+    _ensure_unused(plan)
+    image = _check_ready(plan_path, plan)
+    disc = plan["disc"]
+    _ensure_one_usb_drive(disc)
+    if plan["kind"] not in FIRST_KINDS:
         try:
-            with _ignore_terminal_interrupts():
-                return _attempt_write(image, plan_path, plan, lock_fd, display)
-        except KeyboardInterrupt:
-            return {"status": "write_unknown", "reason": "READBACK_INTERRUPTED",
-                    "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
+            subprocess.run(["/usr/sbin/diskutil", "unmountDisk", "/dev/" + disc["device"]],
+                           capture_output=True, check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise CliError("UNMOUNT_FAILED", "macOS could not unmount the approved disc for writing.") from error
+    _require_same_disc(disc)
+    result = _attempt_write(image, plan_path, plan, lock_fd, display)
+    if wait_for_disc and result["status"] == "awaiting_readback":
+        display.show("Waiting for disc")
+        deadline = monotonic() + READBACK_GRACE_SECONDS
+        while result["status"] == "awaiting_readback" and monotonic() < deadline:
+            sleep(2)
+            result = _readback_status(plan_path, plan, native_exit=result["native_exit"],
+                                      write_reason=result["write_reason"], progress=display)
+    return result
 
 
 def _attempt_write(image, plan_path, plan, lock_fd, progress):

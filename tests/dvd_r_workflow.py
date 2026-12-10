@@ -299,5 +299,8 @@ def check_workflow(work):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="samedisc-dvd-r-") as directory:
+    from dedicated_workflow import run_inline
+
+    with (TemporaryDirectory(prefix="samedisc-dvd-r-") as directory,
+          mock.patch("write_worker.run_confirmed", side_effect=run_inline)):
         check_workflow(Path(directory))

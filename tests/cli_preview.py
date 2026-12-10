@@ -118,9 +118,10 @@ def check_bundle(work):
             "__main__.py", "LICENSE", "append_image.py", "cd_device.py", "check_cd01.py",
             "cli.py", "cli_plan.py", "dedicated_cd.py", "disc_diagnostics.py", "iso9660.py",
             "joliet_names.py", "physical.py", "session_image.py", "fixture_disc.py", "sessions.py",
-            "terminal_ui.py",
+            "terminal_ui.py", "write_worker.py",
         }
-    env = {**os.environ, "TMPDIR": str(work), "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}
+    env = {**os.environ, "HOME": str(work / "home"), "TMPDIR": str(work),
+           "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}
     env.pop("PYTHONPATH", None)
 
     def command(*args):
@@ -129,11 +130,27 @@ def check_bundle(work):
 
     assert "see the disc and then drag files" in command("--help")
     assert command("--version").startswith("SameDisc ")
+    assert json.loads(command("status", "--json"))["status"] == "no_write"
     selected = work / "拖入 文件.txt"
     selected.write_bytes(b"standalone command\n")
     plan = json.loads(command("plan", "--fixture", "nero", selected.name, "--json"))
     result = json.loads(command("build", "--plan", plan["plan_path"], "--json"))
     assert result["status"] == "verified" and Path(result["image_path"]).is_file()
+    worker_probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import write_worker
+from terminal_ui import ProgressLine
+# An absent ready plan lets the archived worker exercise its launch and reporting without a device.
+path = Path.cwd() / 'missing' / 'ready.json'
+result = write_worker.run_confirmed(path, {'plan_id': 'a' * 64}, ProgressLine(sys.stderr), wait_for_disc=True)
+assert result['status'] == 'rejected' and result['reason'] == 'COMMAND_FAILED', result
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", worker_probe, executable],
+                   cwd=work, env=env, check=True, timeout=10)
+    assert "Could not continue" in subprocess.run(["samedisc", "status"], cwd=work, env=env,
+                                                  capture_output=True, text=True, timeout=10).stderr
     print("PASS standalone samedisc on PATH, outside the checkout, with Chinese and spaces in a selected path")
 
 

@@ -23,6 +23,7 @@ MODULES = (
     "scripts/physical.py",
     "scripts/session_image.py",
     "scripts/terminal_ui.py",
+    "scripts/write_worker.py",
     "fixtures/fixture_disc.py",
     "fixtures/sessions.py",
 )

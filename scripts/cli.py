@@ -22,7 +22,7 @@ from terminal_ui import Terminal, byte_size, text_value
 
 
 VERSION = "0.1.0-alpha.2.dev0"
-COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify"}
+COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status"}
 
 HINTS = {
     "NO_DRIVE": "Connect one USB optical drive to this Mac and run inspect again.",
@@ -51,6 +51,7 @@ HINTS = {
     "MISSING_XORRISO": "Install xorriso and make it available on your PATH. With Homebrew, run brew install xorriso.",
     "INPUT_UNAVAILABLE": "Check the selected path and its permissions. For cloud files, download them first.",
     "UNMOUNT_FAILED": "Close apps using the disc and prepare a new plan.",
+    "WRITE_WORKER_STOPPED": "The background task stopped before recording a result.",
 }
 
 
@@ -82,7 +83,8 @@ def arguments():
     append.add_argument("--plan", type=Path, required=True)
     verify = subparsers.add_parser("verify", help="Read back a previously attempted session")
     verify.add_argument("--plan", type=Path, required=True)
-    for command in (burn, inspect, plan, build, append, verify):
+    status = subparsers.add_parser("status", help="Show the progress or result of the last write")
+    for command in (burn, inspect, plan, build, append, verify, status):
         command.add_argument("--json", action="store_true", help="Print one versioned JSON result")
     return parser
 
@@ -182,7 +184,12 @@ def emit(result, json_output):
     elif result["status"] == "write_in_progress":
         ui = Terminal(sys.stdout)
         ui.heading("Drive busy")
-        ui.status("SameDisc is writing. Wait before reading back or ejecting the disc.", "warning")
+        ui.status("A disc write or readback is in progress. Keep the drive connected.", "warning")
+        if phase := result.get("phase"):
+            percent = result.get("percent")
+            ui.rows(("Progress", phase if percent is None else f"{phase} · {percent}%"))
+    elif result["status"] == "no_write":
+        Terminal(sys.stdout).status("No background write recorded.", "warning")
     elif result["status"] == "verified" and "image_path" not in result:
         ui = Terminal(sys.stdout)
         ui.heading("Write complete")
@@ -347,6 +354,9 @@ def execute_command(args):
     if args.command == "append":
         from physical import append_once
         require_confirmation_terminal()
-        return append_once(args.plan.absolute(), confirm_write)
+        return append_once(args.plan.absolute(), confirm_write, wait_for_disc=True)
+    if args.command == "status":
+        from write_worker import latest_write
+        return latest_write()
     from physical import verify_plan
     return verify_plan(args.plan.absolute())
