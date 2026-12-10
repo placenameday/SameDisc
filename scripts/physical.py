@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import stat
@@ -357,13 +358,70 @@ def _ignore_terminal_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
+def _progress(message):
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A closed terminal or pipe must not interfere with an active burn.
+        pass
+
+
+NATIVE_STAGES = (
+    (rb"Preparing(?: track \d+)?\s*\.\.\.", "Preparing the drive"),
+    (rb"Writing(?: track \d+)?\s*\.\.\.", "Writing data"),
+    (rb"Closing\.\.\.(?: \(this might take a while\))?", "Finishing the current session"),
+    (rb"Verifying\.\.\.", "Drive verification"),
+    (rb"Finishing up\.\.\.", "Finishing the session"),
+)
+NATIVE_PERCENT = re.compile(rb"(?:\[[ #*=<>.:-]*\]\s*)?(\d{1,3})\s*%")
+
+
+def _watch_writer(stream):
+    stage = "Writing the disc"
+    percent = None
+    pending = b""
+    start = last_update = monotonic()
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while True:
+            if selector.select(timeout=1):
+                chunk = os.read(stream.fileno(), 4096)
+                if not chunk:
+                    return
+                frames = re.split(rb"[\r\n\x08]", pending + chunk)
+                pending = frames.pop()[-256:]
+                for frame in frames:
+                    frame = frame.strip()
+                    for pattern, label in NATIVE_STAGES:
+                        if re.fullmatch(pattern, frame) and label != stage:
+                            stage, percent = label, None
+                            _progress(f"{stage}…")
+                            last_update = monotonic()
+                            break
+                    match = NATIVE_PERCENT.fullmatch(frame)
+                    if match and (value := int(match[1])) <= 100 and (percent is None or value > percent):
+                        percent = value
+                        _progress(f"{stage} · {percent}%")
+                        last_update = monotonic()
+            now = monotonic()
+            if now - last_update >= 10:
+                _progress(f"{stage} · {int(now - start)}s elapsed")
+                last_update = now
+
+
 def _burn_image(image, lock_fd):
-    print("Writing the approved disc session. Wait for readback before ejecting the disc.", file=sys.stderr, flush=True)
+    _progress("Writing the approved disc session. Wait for readback before ejecting the disc.")
     # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
-    with _ignore_terminal_interrupts():
-        return subprocess.run(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
-                               "-noerase", "-verify", "-mount", str(image)], capture_output=True, stdin=subprocess.DEVNULL,
-                              start_new_session=True, pass_fds=(lock_fd,))
+    with (_ignore_terminal_interrupts(),
+          subprocess.Popen(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
+                            "-noerase", "-verify", "-mount", str(image)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                           pass_fds=(lock_fd,)) as writer):
+        try:
+            _watch_writer(writer.stdout)
+        except OSError:
+            writer.communicate()
+    return writer
 
 
 def _attempt_path(plan):
@@ -457,6 +515,15 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
     expected = plan["disc"]
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
                "write_reason": write_reason}
+    last_progress = monotonic()
+
+    def read_progress(done, total):
+        nonlocal last_progress
+        now = monotonic()
+        if done == total or now - last_progress >= 2:
+            _progress(f"Reading back · {done * 100 // total}%")
+            last_progress = now
+
     try:
         snapshot = current_disc()
     except DiscStatusError as error:
@@ -468,15 +535,17 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
+        _progress("Reading back the recorded session…")
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
-                                 source_metadata_sha256=plan.get("source_metadata_sha256"))
+                                 source_metadata_sha256=plan.get("source_metadata_sha256"),
+                                 progress=read_progress)
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else
                   "READBACK_FAILED" if isinstance(error, OSError) else "READBACK_MISMATCH")
         return {**context, "status": status, "reason": reason}
-    result = {**context, "status": "verified", **checked}
+    result = {**context, "status": "verified", "medium": expected["medium"], **checked}
     try:
         (plan_path.parent / IMAGE_NAME).unlink(missing_ok=True)
     except OSError:

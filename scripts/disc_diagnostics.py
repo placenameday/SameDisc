@@ -1,17 +1,17 @@
-"""Read-only directory checks. Reports contain counts and reasons, never disc paths."""
+"""Read-only directory checks with an optional local terminal listing."""
 
 import os
 import stat
 
-from cd_device import DiscStatusError, current_disc, read_sector, write_blocker
+from cd_device import READ_ONLY_BLOCKS, DiscStatusError, blank_disc, current_disc, read_sector, write_blocker
 from cli_plan import MODE_NAMES
-from dedicated_cd import binding
+from dedicated_cd import data_source_track
 from iso9660 import BLOCK, InvalidImage, UnsupportedFilesystem
 from joliet_names import JolietNameError
 from session_image import capture_session_metadata
 
 
-def _probe_session(tracks, source, fd, block_bytes):
+def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
     if source.damaged:
         return {"reason": "DAMAGED_TRACK", "message": "The drive reports this session's track as damaged."}
     if source.mode not in MODE_NAMES or (block_bytes == BLOCK and source.mode != 1):
@@ -27,18 +27,32 @@ def _probe_session(tracks, source, fd, block_bytes):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses directory features outside the supported format."}
     except InvalidImage:
         return {"reason": "DIRECTORY_UNVERIFIED", "message": "The ISO9660/Joliet directory could not be verified."}
-    return {"reason": None, "files": sum(not entry.directory for entry in entries.values()),
-            "source_format": "DVD 2048-byte sectors" if block_bytes == BLOCK else MODE_NAMES[source.mode],
-            "filesystems": ["ISO9660", "Joliet"]}
+    result = {"reason": None, "files": sum(not entry.directory for entry in entries.values()),
+              "source_format": "DVD 2048-byte sectors" if block_bytes == BLOCK else MODE_NAMES[source.mode],
+              "filesystems": ["ISO9660", "Joliet"]}
+    if include_paths:
+        result["directory_listing"] = sorted((path, entry.directory, entry.size) for path, entry in entries.items())
+    return result
 
 
-def inspect_disc(*, history=False):
-    snapshot = current_disc()
+def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allow_read_only=False):
+    try:
+        snapshot = current_disc(allow_read_only=allow_read_only)
+    except DiscStatusError as error:
+        if not accept_blank or error.reason != "BLANK_DISC":
+            raise
+        disc = blank_disc()
+        if error.medium and disc["medium"] != error.medium:
+            raise DiscStatusError("DISC_CHANGED", "The medium changed during inspection.")
+        return {"status": "inspected", "drive": disc["drive"]["model"], "medium": disc["medium"],
+                "recorded_sessions": 0, "recorded_blocks": 0, "files": 0, "blank": True, "appendable": True,
+                "free_blocks": disc["free_blocks"], "next_writable_lba": 0}
     media, tracks, _ = snapshot
     recorded = sorted({track.session: track for track in tracks if not track.blank}.values(),
                       key=lambda track: track.session)
     addresses = media["nwa"]
     report = {"status": "inspected", "drive": media["drive"]["model"], "medium": media["medium"],
+              "recorded_sessions": len(recorded), "recorded_blocks": sum(t.blocks for t in tracks if not t.blank),
               "appendable": False, "free_blocks": media["free_blocks"],
               "next_writable_lba": addresses[0] if len(addresses) == 1 else None}
     if not recorded:
@@ -50,26 +64,29 @@ def inspect_disc(*, history=False):
             fd = handle.fileno()
             if not stat.S_ISCHR(os.fstat(fd).st_mode):
                 raise DiscStatusError("DEVICE_UNAVAILABLE", "Expected a raw optical device.")
-            if current_disc() != snapshot:
+            if current_disc(allow_read_only=allow_read_only) != snapshot:
                 raise DiscStatusError("DISC_CHANGED", "The disc changed before inspection.")
-            probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"])}
+            probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"],
+                                                                  include_paths=include_paths and source == recorded[-1])}
                       for source in selected]
     except OSError:
         raise DiscStatusError("DISC_READ_FAILED", "The drive could not open the disc for reading.") from None
-    if current_disc() != snapshot:
+    if current_disc(allow_read_only=allow_read_only) != snapshot:
         raise DiscStatusError("DISC_CHANGED", "The disc changed during inspection.")
 
     report.update(probes[-1])
     blocker = write_blocker(media, tracks)
+    if media["medium"] in READ_ONLY_BLOCKS and blocker and blocker.reason == "DISC_CLOSED":
+        blocker = DiscStatusError("READ_ONLY_MEDIA", "This disc reports read-only media.")
     if blocker and (report["reason"] is None or blocker.reason == "DAMAGED_TRACK"):
         report.update(reason=blocker.reason, message=str(blocker))
-    if media["medium"] == "DVD-R" and report["reason"] is None:
+    if report["reason"] is None:
         try:
-            binding(snapshot)
+            data_source_track(snapshot)
         except DiscStatusError as error:
             report.update(reason=error.reason, message=str(error))
         except InvalidImage:
-            report.update(reason="UNSUPPORTED_FORMAT", message="The DVD-R track layout cannot be safely appended.")
+            report.update(reason="UNSUPPORTED_FORMAT", message="The optical disc cannot be safely appended.")
     report["appendable"] = report["reason"] is None
     if history:
         report["history"] = probes

@@ -3,6 +3,7 @@
 import argparse
 import errno
 import json
+import os
 from pathlib import Path
 import plistlib
 import shlex
@@ -58,8 +59,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments():
-    parser = Parser(prog="samedisc", usage="%(prog)s PATH ... | %(prog)s COMMAND ...",
-                    description="Type samedisc, add a space, then drag files or folders into Terminal and press Return.")
+    parser = Parser(prog="samedisc", usage="%(prog)s [PATH ... | COMMAND ...]",
+                    description="Run samedisc to see the disc and then drag files, or pass file paths directly.")
     parser.add_argument("--version", action="version", version=f"SameDisc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     burn = subparsers.add_parser("burn", help="Write the selected files (the default when given paths)")
@@ -107,11 +108,15 @@ def emit(result, json_output):
             next_step = f"To check this write again, run {verify} with the original disc."
             hint = f"{hint} {next_step}" if hint else next_step
     if json_output:
-        report = {"schema_version": SCHEMA_VERSION, "reason": None, **result}
+        report = {"schema_version": SCHEMA_VERSION, "reason": None,
+                  **{key: value for key, value in result.items() if key != "directory_listing"}}
         if hint:
             report["hint"] = hint
         print(json.dumps(report, ensure_ascii=False))
     elif result["status"] == "rejected":
+        if result.get("drive"):
+            medium = f" · {result['medium']!r}" if result.get("medium") else ""
+            print(f"Optical drive {result['drive']!r}{medium}", file=sys.stderr)
         print(f"samedisc: {result['message']}", file=sys.stderr)
         if hint:
             print(hint, file=sys.stderr)
@@ -119,10 +124,21 @@ def emit(result, json_output):
         title = f"Synthetic {result['fixture']} source" if "fixture" in result else result.get("drive") or "Optical drive"
         available = result["free_blocks"]
         capacity = "free space unknown" if available is None else f"{available * BLOCK / (1024 * 1024):.1f} MiB available"
-        state = "open for append" if result["appendable"] else "append unavailable"
+        state = ("blank, ready for first write" if result.get("blank") else
+                 "open for append" if result["appendable"] else "writing unavailable")
         print(f"{title} · {result['medium']} · {state} · {capacity}")
+        if "recorded_sessions" in result:
+            count = result["recorded_sessions"]
+            files = f" · {result['files']} files" if "files" in result else " · file list unavailable"
+            used = result["recorded_blocks"] * BLOCK / (1024 * 1024)
+            print(f"{count} recorded {'session' if count == 1 else 'sessions'}{files} · {used:.1f} MiB recorded")
         if "source_format" in result:
-            print(f"Session {result['session']} · {result['source_format']} · {result['files']} files")
+            files = f" · {result['files']} files" if "recorded_sessions" not in result else ""
+            print(f"Session {result['session']} · {result['source_format']}{files}")
+        if listing := result.get("directory_listing"):
+            print("Files on disc")
+            for path, directory, size in listing:
+                print(f"  {path + '/'!r}" if directory else f"  {path!r} · {size:,} B")
         if result.get("message"):
             print(result["message"])
         if hint:
@@ -147,8 +163,10 @@ def emit(result, json_output):
     elif result["status"] == "write_in_progress":
         print("The drive is in use by a SameDisc write. Wait before reading back or ejecting the disc.")
     elif result["status"] == "verified" and "image_path" not in result:
-        print(f"Readback verified · session {result['session']} · {result['files']} files")
-        print(f"Disc remains open · next writable LBA {result['next_lba']} · {result['free_blocks']} blocks free")
+        medium = f"{result['medium']} · " if "medium" in result else ""
+        print(f"Write complete and readback verified · {medium}session {result['session']} · {result['files']} files")
+        print(f"Disc remains open · {result['free_blocks'] * BLOCK / (1024 * 1024):.1f} MiB free "
+              f"· next writable LBA {result['next_lba']}")
         print(f"SHA-256 {result['image_sha256']}")
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
@@ -200,48 +218,45 @@ def confirm_write(summary):
     return sys.stdin.readline().rstrip("\r\n") == token
 
 
+def run_burn(paths):
+    from physical import burn_selected
+
+    require_confirmation_terminal()
+    print("Checking the disc and preparing your files…", file=sys.stderr, flush=True)
+    return burn_selected(paths, confirm_write)
+
+
+def browse_disc(json_output):
+    interactive = not json_output and sys.stdin.isatty() and sys.stdout.isatty()
+    report = inspect_disc(accept_blank=True, include_paths=interactive, allow_read_only=True)
+    emit(report, json_output)
+    if not interactive or not report["appendable"]:
+        return None
+    print("Drag files or folders here and press Return. Press Return on an empty line to exit.",
+          file=sys.stderr, flush=True)
+    try:
+        paths = shlex.split(sys.stdin.readline())
+    except ValueError as error:
+        raise CliError("USAGE", "The paths have an unmatched quote or escape. Drag the files again to select them.") from error
+    if not paths:
+        return None
+    return run_burn([os.path.expanduser(path) for path in paths])
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if not argv:
-        arguments().print_help()
-        return 0
+    dashboard = not argv or argv == ["--json"]
     json_output = "--json" in argv[:argv.index("--")] if "--" in argv else "--json" in argv
-    if argv and argv[0] not in COMMANDS and argv[0] not in ("--help", "-h", "--version"):
+    if not dashboard and argv[0] not in COMMANDS and argv[0] not in ("--help", "-h", "--version"):
         argv = ["burn", *argv]
     try:
-        args = arguments().parse_args(argv)
-        if args.command == "burn":
-            from physical import burn_selected
-            require_confirmation_terminal()
-            print("Checking the disc and preparing your files…", file=sys.stderr, flush=True)
-            result = burn_selected(args.paths, confirm_write)
-        elif args.command == "inspect":
-            result = inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
-        elif args.command == "plan":
-            if args.blank_test_disc:
-                if args.paths:
-                    raise CliError("USAGE", "The blank test-disc plan uses the built-in session A files.")
-                from physical import prepare_first_plan
-                result = prepare_first_plan()
-            elif not args.paths:
-                raise CliError("USAGE", "Select at least one file or directory.")
-            elif args.test_disc:
-                from physical import prepare_plan
-                result = prepare_plan(args.paths)
-            elif args.fixture:
-                result = create_plan(args.fixture, args.paths)
-            else:
-                from physical import prepare_selected
-                result = prepare_selected(args.paths)
-        elif args.command == "build":
-            result = build_plan(args.plan.absolute())
-        elif args.command == "append":
-            from physical import append_once
-            require_confirmation_terminal()
-            result = append_once(args.plan.absolute(), confirm_write)
+        if dashboard:
+            result = browse_disc(json_output)
+            if result is None:
+                return 0
         else:
-            from physical import verify_plan
-            result = verify_plan(args.plan.absolute())
+            args = arguments().parse_args(argv)
+            result = execute_command(args)
     except KeyboardInterrupt:
         emit({"status": "cancelled", "reason": "CANCELLED"}, json_output)
         return 130
@@ -258,9 +273,42 @@ def main(argv=None):
         else:
             reason, message = "COMMAND_FAILED", "SameDisc could not complete the operation. Check the inputs and drive."
         details = error.details if isinstance(error, CliError) else {}
-        if isinstance(error, DiscStatusError) and error.medium:
-            details = {"medium": error.medium}
+        if isinstance(error, DiscStatusError):
+            if error.medium:
+                details["medium"] = error.medium
+            if error.drive:
+                details["drive"] = error.drive
         emit({"status": "rejected", "reason": reason, "message": message, **details}, json_output)
         return 2 if reason == "USAGE" else 1
-    emit(result, args.json)
+    emit(result, json_output)
     return 1 if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown", "not_written", "write_in_progress") else 0
+
+
+def execute_command(args):
+    if args.command == "burn":
+        return run_burn(args.paths)
+    if args.command == "inspect":
+        return inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
+    if args.command == "plan":
+        if args.blank_test_disc:
+            if args.paths:
+                raise CliError("USAGE", "The blank test-disc plan uses the built-in session A files.")
+            from physical import prepare_first_plan
+            return prepare_first_plan()
+        if not args.paths:
+            raise CliError("USAGE", "Select at least one file or directory.")
+        if args.test_disc:
+            from physical import prepare_plan
+            return prepare_plan(args.paths)
+        if args.fixture:
+            return create_plan(args.fixture, args.paths)
+        from physical import prepare_selected
+        return prepare_selected(args.paths)
+    if args.command == "build":
+        return build_plan(args.plan.absolute())
+    if args.command == "append":
+        from physical import append_once
+        require_confirmation_terminal()
+        return append_once(args.plan.absolute(), confirm_write)
+    from physical import verify_plan
+    return verify_plan(args.plan.absolute())

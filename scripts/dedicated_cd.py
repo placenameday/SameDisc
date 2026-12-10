@@ -100,17 +100,23 @@ def prepare_source(snapshot):
     return source, metadata, previous, old_ranges
 
 
-def prepare_data_source(snapshot):
-    """Read a verified directory from the latest supported data session."""
+def data_source_track(snapshot):
+    """Locate the latest track only if the disc has an appendable layout."""
     binding(snapshot)
-    status, tracks, _ = snapshot
+    _, tracks, _ = snapshot
     recorded = [track for track in tracks if not track.blank]
     numbers = list(range(1, len(recorded) + 1))
     if ([track.number for track in recorded] != numbers or [track.session for track in recorded] != numbers
             or any(track.mode not in CD_DATA_PAYLOAD for track in recorded)
             or any(left.start + left.blocks > right.start for left, right in zip(recorded, recorded[1:]))):
         raise DiscStatusError("UNSUPPORTED_FORMAT", "The disc must have one supported data track per session in order.")
-    source = recorded[-1]
+    return recorded[-1]
+
+
+def prepare_data_source(snapshot):
+    """Read a verified directory from the latest supported data session."""
+    status, tracks, _ = snapshot
+    source = data_source_track(snapshot)
     with _read_track(snapshot, source, source.blocks) as read_raw:
         metadata, previous, old_ranges = _capture(status, tracks, source.session, read_raw)
     return source, metadata, previous, old_ranges
@@ -159,7 +165,7 @@ def metadata_digest(metadata):
 
 
 def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, check_fixture=True,
-                   source_metadata_sha256=None):
+                   source_metadata_sha256=None, progress=None):
     """Verify one new session and all prior track boundaries against the plan."""
     if (type(image_blocks) is not int or image_blocks < 19 or not isinstance(image_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)):
@@ -195,8 +201,11 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, ch
     digest = sha256()
     with _read_track(snapshot, latest, image_blocks) as read_raw:
         read = data_sector_reader(read_raw, latest.mode, status["reported_block_bytes"])
-        for lba in range(latest.start, latest.start + image_blocks):
+        interval = max(1, min(image_blocks // 100, 4096))
+        for done, lba in enumerate(range(latest.start, latest.start + image_blocks), 1):
             digest.update(read(lba))
+            if progress and (done == image_blocks or done % interval == 0):
+                progress(done, image_blocks)
         if digest.hexdigest() != image_sha256:
             raise ReadbackError("READBACK_MISMATCH", "The recorded session differs from the approved image SHA-256.")
         _, entries, _ = _capture(status, [*previous, replace(latest, blocks=image_blocks)], latest.session, read_raw)

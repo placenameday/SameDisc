@@ -205,24 +205,31 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
 
 
 def test_interrupt(work):
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
     original_handler = signal.getsignal(signal.SIGINT)
 
     def command(args, **kwargs):
         assert args[0] == "/usr/bin/drutil" and kwargs["start_new_session"] is True
         assert "-appendable" in args and "-noerase" in args and "-mount" in args and "-eject" not in args
         assert kwargs["stdin"] == subprocess.DEVNULL and "timeout" not in kwargs
-        script = "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); print('done')"
+        assert kwargs["stdout"] == subprocess.PIPE and kwargs["stderr"] == subprocess.STDOUT
+        script = (
+            "import os, signal, sys; os.fstat(int(sys.argv[1])); os.kill(os.getppid(), signal.SIGINT); "
+            r"os.write(1, b'Writing track 1 ...\r [***  ] 42%\rraw-private-progress\nVerifying...\n')"
+        )
         fd, = kwargs["pass_fds"]
-        return real_run([sys.executable, "-c", script, str(fd)], **kwargs)
+        return real_popen([sys.executable, "-c", script, str(fd)], **kwargs)
 
     fd = os.open(work / "fake.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        with mock.patch("physical.subprocess.run", side_effect=command):
+        with (mock.patch("physical.subprocess.Popen", side_effect=command),
+              redirect_stderr(StringIO()) as progress):
             result = physical._burn_image(work / "fake.iso", fd)
     finally:
         os.close(fd)
-    assert result.returncode == 0 and result.stdout.strip() == b"done"
+    assert result.returncode == 0
+    assert "Writing data · 42%" in progress.getvalue() and "Drive verification" in progress.getvalue()
+    assert "raw-private-progress" not in progress.getvalue()
     assert signal.getsignal(signal.SIGINT) == original_handler
     print("PASS simulated writer survives terminal Ctrl-C; CLI restores its signal handler")
 

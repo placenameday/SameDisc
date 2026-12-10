@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import mock
 
@@ -40,6 +42,7 @@ class FileDVD:
         self.raw_reads = 0
         self.write_hashes = []
         self.real_run = subprocess.run
+        self.real_popen = subprocess.Popen
         self.real_open = os.open
 
     @property
@@ -96,15 +99,34 @@ class FileDVD:
             assert self.ranges, "must not unmount a blank disc"
             data = b""
         else:
-            assert args[:-1] == WRITER, args
-            assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["start_new_session"]
-            image = Path(args[-1])
-            self.write_hashes.append(physical.file_state(image)[1])
-            self.ranges = append_image(self.disc, image, self.addresses[len(self.ranges)], self.ranges)
-            # Exercise readback after macOS replaces the IOMedia registration on remount.
-            self.insertion += 1
-            data = b""
+            raise AssertionError(args)
         return subprocess.CompletedProcess(args, 0, data, b"")
+
+    def popen(self, args, **kwargs):
+        if args[0] == "xorriso":
+            return self.real_popen(args, **kwargs)
+        assert args[:-1] == WRITER, args
+        assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["start_new_session"]
+        image = Path(args[-1])
+        self.write_hashes.append(physical.file_state(image)[1])
+        self.ranges = append_image(self.disc, image, self.addresses[len(self.ranges)], self.ranges)
+        # Exercise readback after macOS replaces the IOMedia registration on remount.
+        self.insertion += 1
+        return self.real_popen([sys.executable, "-c", "print('Writing track 1 ...\\r 37%\\rVerifying...')"], **kwargs)
+
+
+class Terminal(StringIO):
+    def isatty(self):
+        return True
+
+
+def browse(line, *, terminal=True):
+    with (mock.patch("cli.sys.stdin", Terminal(line)),
+          redirect_stdout(Terminal() if terminal else StringIO()) as output,
+          redirect_stderr(StringIO()) as progress):
+        status = cli.main([])
+    assert status == 0
+    return output.getvalue(), progress.getvalue()
 
 
 def run_cli(*args, status_code=0, reason=None):
@@ -120,7 +142,7 @@ def check_workflow(work):
     drive = FileDVD(work)
     second = work / "B"
     make_source(second, SESSIONS[1])
-    third = work / "第三區段.txt"
+    third = work / "第三區段 新文件.txt"
     third.write_bytes(b"third session\n")
     large = work / "large.bin"
     with large.open("wb") as handle:
@@ -130,10 +152,14 @@ def check_workflow(work):
           mock.patch("os.open", side_effect=drive.open),
           mock.patch("stat.S_ISCHR", return_value=True),
           mock.patch("subprocess.run", side_effect=drive.run),
+          mock.patch("subprocess.Popen", side_effect=drive.popen),
           mock.patch("subprocess.check_output", return_value=b"1 vendor Test Optical RR02 USB Unsupported\n"),
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
           mock.patch("cli.confirm_write", approve)):
         assert run_cli("inspect", status_code=1, reason="BLANK_DISC")["medium"] == "DVD-R"
+        report, prompt = browse("\n")
+        assert "0 recorded sessions · 0 files" in report and "ready for first write" in report
+        assert "Drag files" in prompt and run_cli()["recorded_sessions"] == 0
         drive.medium = "DVD+R"
         run_cli(third, status_code=1, reason="UNSUPPORTED_MEDIA")
         approve.assert_not_called()
@@ -169,6 +195,8 @@ def check_workflow(work):
 
         drive.closed = True
         assert not run_cli("inspect", reason="DISC_CLOSED")["appendable"]
+        report, prompt = browse("\n")
+        assert "writing unavailable" in report and "ascii.txt" in report and "Drag files" not in prompt
         drive.closed = False
         drive.damaged = True
         run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="DAMAGED_TRACK")
@@ -238,8 +266,12 @@ def check_workflow(work):
         expected = {**SESSIONS[0], **SESSIONS[1]}
         verify(second_files, dirs, expected, first_files, drive.ranges[-1])
 
-        result = run_cli(third)
-        assert result["status"] == "verified" and result["session"] == 3
+        quiet, prompt = browse(shlex.quote(str(third)) + "\n", terminal=False)
+        assert "新增 B.txt" not in quiet and "Drag files" not in prompt and len(drive.write_hashes) == 2
+        report, progress = browse(str(third).replace(" ", "\\ ") + "\n")
+        assert "2 recorded sessions · 6 files" in report and "新增 B.txt" in report
+        assert "Write complete and readback verified" in report and "session 3 · 7 files" in report
+        assert "Writing data · 37%" in progress and "Reading back · 100%" in progress
         files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
         verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])
         report = run_cli("inspect", "--history")
@@ -251,6 +283,10 @@ def check_workflow(work):
         run_cli("inspect", status_code=1, reason="UNSUPPORTED_MEDIA")
         drive.medium = "DVD-ROM"
         run_cli("inspect", status_code=1, reason="READ_ONLY_MEDIA")
+        drive.closed = True
+        report, prompt = browse(shlex.quote(str(third)) + "\n")
+        assert "DVD-ROM" in report and "read-only media" in report and third.name in report
+        assert "Drag files" not in prompt and len(drive.write_hashes) == 3
     print("PASS DVD-R first write and two appends, exact image hashes, Chinese paths, file hashes and old extents")
     print("PASS automatic DVD-R selection, per-plan confirmation, insertion changes, UDF bridge, capacity, short read and media gates")
     for index, ((start, end), digest) in enumerate(zip(drive.ranges, drive.write_hashes), 1):

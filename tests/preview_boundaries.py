@@ -73,6 +73,10 @@ def check_devices():
     assert inspect_json(b'<?xml version="1.0"?><root/>', "NO_DRIVE")
     inspect_json(b'<?xml version="1.0"?><root><statusfordevice/><statusfordevice/></root>', "MULTIPLE_DRIVES")
     inspect_json(device_xml(""), "NO_DISC")
+    with (mock.patch("cd_device.subprocess.run", side_effect=lambda *args, **kwargs: read_status(device_xml(""), *args, **kwargs)),
+          redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr):
+        assert cli.main([]) == 1
+    assert "Test Optical" in stderr.getvalue() and "Insert a disc" in stderr.getvalue() and not stdout.getvalue()
     inspect_json(device_xml("<mediaIsBusy/>"), "DEVICE_BUSY")
     inspect_json(device_xml(PRESENT), "UNRECOGNIZED_DISC")
     inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="DVD+R"/></mediaInfo>'), "UNSUPPORTED_MEDIA")

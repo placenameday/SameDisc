@@ -123,7 +123,7 @@ def check_bundle(work):
         return subprocess.run(["samedisc", *args], cwd=work, env=env, text=True,
                               capture_output=True, check=True, timeout=75).stdout
 
-    assert "drag files or folders" in command()
+    assert "see the disc and then drag files" in command("--help")
     assert command("--version").startswith("SameDisc ")
     selected = work / "拖入 文件.txt"
     selected.write_bytes(b"standalone command\n")
