@@ -185,7 +185,10 @@ def emit(result, json_output):
         ui = Terminal(sys.stdout)
         ui.heading("Drive busy")
         ui.status("A disc write or readback is in progress. Keep the drive connected.", "warning")
-        if phase := result.get("phase"):
+        if result.get("phase"):
+            from write_worker import progress_label
+
+            phase = progress_label(result)
             percent = result.get("percent")
             ui.rows(("Progress", phase if percent is None else f"{phase} · {percent}%"))
     elif result["status"] == "no_write":

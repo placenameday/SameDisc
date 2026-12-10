@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from time import sleep
+from time import monotonic, sleep
 from xml.etree.ElementTree import ParseError
 
 from cd_device import DiscStatusError
@@ -46,8 +46,22 @@ def _state_path(context):
     return physical._attempt_path(context).with_suffix(".status.json")
 
 
-def _running(context, phase, percent=None):
-    return {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY", "phase": phase, "percent": percent}
+def _running(context, phase, percent=None, *, phase_started=None, last_write_percent=None):
+    return {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY", "phase": phase, "percent": percent,
+            "phase_started": monotonic() if phase_started is None else phase_started,
+            "last_write_percent": last_write_percent}
+
+
+def progress_label(state, *, elapsed=True):
+    phase = state["phase"]
+    write_percent = state.get("last_write_percent")
+    if state.get("percent") is None and write_percent is not None:
+        phase += f" · Last write report {write_percent}%"
+    if elapsed and (started := state.get("phase_started")) is not None:
+        seconds = int(monotonic() - started)
+        if seconds > 0:
+            phase += f" · {seconds}s"
+    return phase
 
 
 def _incomplete(context):
@@ -85,12 +99,19 @@ class SavedProgress:
         self.context = context
         self.path = path
         self.last_update = None
+        self.phase_started = None
+        self.last_write_percent = None
 
     def show(self, message, percent=None):
         update = message, percent
         if update != self.last_update:
+            if percent is not None and message in ("Writing", physical.WRITING_DATA):
+                self.last_write_percent = percent
+            if self.last_update is None or message != self.last_update[0]:
+                self.phase_started = monotonic()
             try:
-                _save(self.path, _running(self.context, *update))
+                _save(self.path, _running(self.context, *update, phase_started=self.phase_started,
+                                           last_write_percent=self.last_write_percent))
             except OSError:
                 # Losing progress output must never interrupt a write.
                 return
@@ -128,7 +149,7 @@ def _observe(worker, context, state_path, progress):
         if state["status"] == "write_in_progress":
             if finished:
                 return _incomplete(context)
-            update = state["phase"], state["percent"]
+            update = progress_label(state, elapsed=progress.live), state["percent"]
             if update != displayed:
                 progress.show(*update)
                 displayed = update

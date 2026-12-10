@@ -7,7 +7,6 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
 import signal
 import stat
@@ -351,9 +350,10 @@ def _ignore_terminal_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
+WRITING_DATA = "Writing data"
 NATIVE_STAGES = (
     (rb"Preparing(?: track \d+)?\s*\.\.\.", "Preparing the drive"),
-    (rb"Writing(?: track \d+)?\s*\.\.\.", "Writing data"),
+    (rb"Writing(?: track \d+)?\s*\.\.\.", WRITING_DATA),
     (rb"Closing\.\.\.(?: \(this might take a while\))?", "Finishing the current session"),
     (rb"Verifying\.\.\.", "Drive verification"),
     (rb"Finishing up\.\.\.", "Finishing the session"),
@@ -392,28 +392,16 @@ def _watch_writer(stream, progress):
     stage = "Writing"
     percent = None
     line = bytearray()
-    start = last_update = monotonic()
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_READ)
-        while True:
-            if selector.select(timeout=1):
-                chunk = os.read(stream.fileno(), 4096)
-                if not chunk:
-                    return
-                for frame in _writer_frames(line, chunk):
-                    previous = stage, percent
-                    label, value = _writer_update(frame)
-                    if label and label != stage:
-                        stage, percent = label, None
-                    if value is not None and value <= 100 and (percent is None or value > percent):
-                        percent = value
-                    if (stage, percent) != previous:
-                        progress.show(stage, percent)
-                        last_update = monotonic()
-            now = monotonic()
-            if progress.live and now - last_update >= 1:
-                progress.show(f"{stage} · {int(now - start)}s", percent)
-                last_update = now
+    while chunk := os.read(stream.fileno(), 4096):
+        for frame in _writer_frames(line, chunk):
+            previous = stage, percent
+            label, value = _writer_update(frame)
+            if label and label != stage:
+                stage, percent = label, None
+            if value is not None and value <= 100 and (percent is None or value > percent):
+                percent = value
+            if (stage, percent) != previous:
+                progress.show(stage, percent)
 
 
 # Popen creates the isolated session. The launcher gives it a private /dev/tty, then replaces itself.
@@ -515,8 +503,10 @@ def append_once(plan_path, confirm, *, progress=None, wait_for_disc=False):
 
 def _write_confirmed(plan_path, plan, lock_fd, display, *, wait_for_disc):
     _ensure_unused(plan)
+    display.show("Checking the disc and image")
     image = _check_ready(plan_path, plan)
     disc = plan["disc"]
+    display.show("Preparing the drive")
     _ensure_one_usb_drive(disc)
     if plan["kind"] not in FIRST_KINDS:
         try:
@@ -565,14 +555,17 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
     expected = plan["disc"]
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
                "write_reason": write_reason}
-    last_progress = monotonic()
+    last_progress = None
+    last_percent = 0
 
     def read_progress(done, total):
-        nonlocal last_progress
+        nonlocal last_progress, last_percent
+        percent = done * 100 // total
         now = monotonic()
-        if done == total or now - last_progress >= 2:
-            progress.show("Reading back", done * 100 // total)
+        if percent > last_percent and (done == total or last_progress is None or now - last_progress >= 1):
+            progress.show("Reading back", percent)
             last_progress = now
+            last_percent = percent
 
     try:
         snapshot = current_disc()
@@ -585,7 +578,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
         if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
-        progress.show("Reading back")
+        progress.show("Reading back", 0)
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),

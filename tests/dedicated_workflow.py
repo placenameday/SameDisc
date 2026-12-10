@@ -301,6 +301,7 @@ def burn(path, lock_fd, progress):
     with (root / 'burn-started').open('x'):
         pass
     progress.show('Writing data', 42)
+    progress.show('Finishing the current session')
     deadline = time.monotonic() + 10
     while not (root / 'finish-write').exists():
         assert time.monotonic() < deadline
@@ -336,11 +337,10 @@ if input() == 'yes':
             assert monotonic() < deadline, "detached write did not reach the expected state"
             sleep(0.03)
 
-    def status(expected, percent=None):
+    def status():
         with redirect_stdout(StringIO()) as output:
             cli.main(["status", "--json"])
-        state = json.loads(output.getvalue())
-        return state["status"] == expected and state.get("percent") == percent
+        return json.loads(output.getvalue())
 
     home = work / "home"
     modules = Path(physical.__file__).resolve().parent
@@ -353,15 +353,21 @@ if input() == 'yes':
     try:
         os.write(master, b"yes\n")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
-            wait_for(lambda: status("write_in_progress", 42))
+            wait_for(lambda: status().get("phase") == "Finishing the current session")
             os.close(master)
             master = None
             assert controller.wait(timeout=5) == -signal.SIGHUP
-            assert status("write_in_progress", 42)
+            state = status()
+            assert state["status"] == "write_in_progress" and state["percent"] is None
+            assert state["last_write_percent"] == 42
+            with (mock.patch("write_worker.monotonic", return_value=state["phase_started"] + 3),
+                  redirect_stdout(StringIO()) as output):
+                cli.main(["status"])
+            assert "Finishing the current session · Last write report 42% · 3s" in output.getvalue()
             with mock.patch("physical._load_ready", return_value={"plan_id": "a" * 64}):
                 assert physical.verify_plan(work / "ready.json")["status"] == "write_in_progress"
             (work / "finish-write").touch()
-            wait_for(lambda: status("verified"))
+            wait_for(lambda: status()["status"] == "verified")
             assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
     finally:
         if master is not None:
