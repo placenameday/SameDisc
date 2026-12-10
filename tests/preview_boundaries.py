@@ -201,7 +201,9 @@ def check_finder_view(work):
     old = str(work / "First")
     calls = []
     current = old
-    fail_mount = False
+    mount_error = b""
+    busy = False
+    tty = False
 
     def run(command, **kwargs):
         nonlocal current
@@ -211,14 +213,18 @@ def check_finder_view(work):
         if argv == ("/usr/bin/sudo", "-v"):
             pass
         elif argv == ("/usr/sbin/diskutil", "unmount", "/dev/disk4"):
+            if busy:
+                return subprocess.CompletedProcess(argv, 1)
             current = None
-        elif argv[:8] == ("/usr/bin/sudo", "-n", "/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", "7680"):
-            assert argv[8] == "/dev/disk4" and Path(argv[9]).parent == work
-            if fail_mount:
-                status = 1
-            else:
-                current = argv[9]
-                (Path(current) / "记录.txt").write_bytes(b"ABC")
+        elif "/sbin/mount_cd9660" in argv:
+            privileged = argv[:2] == ("/usr/bin/sudo", "-n")
+            assert argv[2 if privileged else 0:-1] == (
+                "/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", "7680", "/dev/disk4")
+            assert Path(argv[-1]).parent == work
+            if mount_error and not privileged:
+                return subprocess.CompletedProcess(argv, 1, b"", mount_error)
+            current = argv[-1]
+            (Path(current) / "记录.txt").write_bytes(b"ABC")
         elif argv == ("/usr/bin/open", "-a", "Finder", current):
             pass
         elif argv == ("/usr/sbin/diskutil", "mount", "readOnly", "/dev/disk4"):
@@ -241,18 +247,33 @@ def check_finder_view(work):
           mock.patch("os.path.ismount", side_effect=lambda path: str(path) == current),
           mock.patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
           mock.patch("subprocess.run", side_effect=run),
-          mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), redirect_stderr(StringIO())):
+          mock.patch("sys.stdin", mock.Mock(isatty=lambda: tty)), redirect_stderr(StringIO())):
         status, report = execute()
         assert status == 0 and (report["status"], report["session"], report["files"], report["read_only"]) == ("opened", 4, 1, True)
         assert execute() == (status, report)
-        assert calls.count(("/usr/bin/sudo", "-v")) == 1
+        assert all(call[0] != "/usr/bin/sudo" for call in calls)
 
         current = old
-        fail_mount = True
+        mount_error = b"Resource busy"
         status, report = execute()
         assert status == 1 and report["reason"] == "MOUNT_FAILED" and current == old
         assert calls[-1] == ("/usr/sbin/diskutil", "mount", "readOnly", "/dev/disk4")
-    print("PASS Finder opens the verified latest session read-only, reuses it and restores the default view on failure")
+        mount_error = b"Operation not permitted"
+        status, report = execute()
+        assert status == 1 and report["reason"] == "TERMINAL_REQUIRED" and current == old
+        assert all(call[0] != "/usr/bin/sudo" for call in calls)
+        tty = True
+        status, report = execute()
+        assert status == 0 and report["session"] == 4 and calls.count(("/usr/bin/sudo", "-v")) == 1
+        assert execute() == (status, report)
+        assert calls.count(("/usr/bin/sudo", "-v")) == 1
+        current = old
+        busy = True
+        calls.clear()
+        status, report = execute()
+        assert status == 1 and report["reason"] == "FINDER_VOLUME_BUSY" and current == old
+        assert calls == [("/usr/sbin/diskutil", "unmount", "/dev/disk4")]
+    print("PASS Finder verifies and reuses the latest read-only mount, requesting approval only on a permission denial")
 
 
 if __name__ == "__main__":

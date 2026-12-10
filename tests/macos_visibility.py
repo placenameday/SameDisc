@@ -2,6 +2,7 @@
 """Verify how macOS mounts a selected session's descriptors with synthetic data."""
 
 from hashlib import sha256
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -71,6 +72,30 @@ def check_mounted(image, start, mount, expected):
     actual = native_mount(image, mount)
     if actual != {name: sha256(data).hexdigest() for name, data in expected.items()}:
         raise InvalidImage("native macOS mount did not show the expected paths and SHA-256")
+
+
+def check_session_mount(image, start, mount, expected):
+    """Select the later session on a read-only, file-backed device as the current user."""
+    mount.mkdir()
+    reply = subprocess.check_output(["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--noMount",
+                                     "--plist", str(image)], timeout=30)
+    entity, = plistlib.loads(reply)["system-entities"]
+    device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
+    info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=15))
+    if info.get("VirtualOrPhysical") != "Virtual" or not info.get("WholeDisk"):
+        raise InvalidImage("expected a virtual whole disk for the session mount test")
+    try:
+        subprocess.run(["/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", str(start),
+                        device, str(mount)], check=True, timeout=30)
+        if not os.path.ismount(mount) or not os.statvfs(mount).f_flag & os.ST_RDONLY:
+            raise InvalidImage("selected session is not mounted read-only")
+        actual = {p.relative_to(mount).as_posix(): sha256(p.read_bytes()).digest()
+                  for p in mount.rglob("*") if p.is_file()}
+        if actual != {name: sha256(data).digest() for name, data in expected.items()}:
+            raise InvalidImage("selected session files differ from the combined fixture")
+        print(f"PASS explicit session mount at LBA {start}, uid {os.getuid()}, {len(actual)} file hashes", flush=True)
+    finally:
+        subprocess.run(["/usr/bin/hdiutil", "detach", device], check=True, capture_output=True, timeout=20)
 
 
 def verify_recovery_session(work, first, previous_addon, previous_files, expected):
@@ -145,6 +170,7 @@ def test(work):
     files, directories = read_image(fixed, start, ranges)
     combined = old | new
     verify(files, directories, combined, previous, ranges[-1])
+    check_session_mount(fixed, start, work / "mount-selected", combined)
     check_mounted(fixed, start, work / "mount-merged", combined)
     print("PASS macOS visibility: correct placement and merged tree are both necessary", flush=True)
     verify_recovery_session(work, first, addon, files, combined)

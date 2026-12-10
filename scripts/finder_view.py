@@ -41,17 +41,27 @@ def _run(*command):
         return False
 
 
-def _mount_latest(snapshot, device, address, entries, existing, target):
+def _mount_latest(snapshot, device, address, entries, existing, target, *, administrator=False):
     unmounted = mounted = verified = False
     try:
         _same_disc(snapshot)
         if existing is not None:
             if not _run("/usr/sbin/diskutil", "unmount", device):
-                raise CliError("UNMOUNT_FAILED", "Close any files open from the DVD and try again.")
+                raise CliError("FINDER_VOLUME_BUSY", "macOS is keeping the current DVD view open. "
+                               "Unlock the Mac, close any files open from the DVD, then retry samedisc open.")
             unmounted = True
         _same_disc(snapshot)
-        if not _run("/usr/bin/sudo", "-n", "/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid",
-                    "-s", str(address), device, str(target)):
+        command = ["/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", str(address), device, str(target)]
+        if administrator:
+            command = ["/usr/bin/sudo", "-n", *command]
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=30, env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.SubprocessError):
+            mounted = os.path.ismount(target)
+            raise CliError("MOUNT_FAILED", "macOS could not complete the read-only DVD mount.") from None
+        if result.returncode:
+            if not administrator and any(msg in result.stderr for msg in (b"Operation not permitted", b"Permission denied")):
+                raise CliError("MOUNT_AUTH_REQUIRED", "macOS requires administrator approval for this device.")
             raise CliError("MOUNT_FAILED", "macOS could not mount the latest DVD session.")
         mounted = True
         _same_disc(snapshot)
@@ -94,15 +104,23 @@ def open_latest_dvd():
         root = _application_root()
         prefix = f"DVD {node} session {source.session} LBA {source.start} "
         mount = Path(existing) if existing else None
-        if (mount is None or mount.parent != root or not mount.name.startswith(prefix)
-                or not _verified_mount(mount, entries)):
-            if not sys.stdin.isatty():
-                raise CliError("TERMINAL_REQUIRED", "Run samedisc open in a terminal for the macOS administrator prompt.")
-            print("macOS requires administrator approval to open this DVD session in Finder.", file=sys.stderr, flush=True)
-            if subprocess.run(["/usr/bin/sudo", "-v"], stdout=sys.stderr).returncode:
-                raise CliError("MOUNT_AUTH_REQUIRED", "Enter the Mac administrator password to mount the latest DVD session.")
+        known_session = mount and (source.start == 0 or (mount.parent == root and mount.name.startswith(prefix)))
+        if not (known_session and _verified_mount(mount, entries)):
             mount = Path(mkdtemp(prefix=prefix, dir=root))
-            _mount_latest(snapshot, device, source.start, entries, existing, mount)
+            try:
+                _mount_latest(snapshot, device, source.start, entries, existing, mount)
+            except CliError as error:
+                if error.reason != "MOUNT_AUTH_REQUIRED":
+                    raise
+                if not sys.stdin.isatty():
+                    raise CliError("TERMINAL_REQUIRED", "Open a terminal for this device's macOS administrator prompt.") from None
+                print(error, file=sys.stderr, flush=True)
+                if subprocess.run(["/usr/bin/sudo", "-v"], stdout=sys.stderr).returncode:
+                    raise
+                _same_disc(snapshot)
+                existing = disk_info(node).get("MountPoint")
+                mount = Path(mkdtemp(prefix=prefix, dir=root))
+                _mount_latest(snapshot, device, source.start, entries, existing, mount, administrator=True)
         _same_disc(snapshot)
         if not _run("/usr/bin/open", "-a", "Finder", str(mount)):
             raise CliError("FINDER_OPEN_FAILED", "The latest DVD session is mounted, but Finder could not open its window.")
