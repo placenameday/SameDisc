@@ -5,7 +5,7 @@ import stat
 
 from cd_device import READ_ONLY_BLOCKS, DiscStatusError, blank_disc, current_disc, read_sector, write_blocker
 from cli_plan import MODE_NAMES
-from dedicated_cd import data_source_track
+from dedicated_cd import ReadbackError, data_source_track, prepare_source
 from iso9660 import BLOCK, InvalidImage, UnsupportedFilesystem
 from joliet_names import JolietNameError
 from session_image import capture_session_metadata
@@ -86,14 +86,21 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
     if blocker and (report["reason"] is None or blocker.reason == "DAMAGED_TRACK"):
         report.update(reason=blocker.reason, message=str(blocker))
     if report["reason"] is None:
+        dvd_plus = media["medium"] == "DVD+R"
         try:
-            data_source_track(snapshot)
+            if dvd_plus:
+                prepare_source(snapshot)
+            else:
+                data_source_track(snapshot)
         except DiscStatusError as error:
             report.update(reason=error.reason, message=str(error))
+        except ReadbackError:
+            report.update(reason="DISC_READ_FAILED", message="The drive could not verify the test files.")
         except InvalidImage:
-            report.update(reason="UNSUPPORTED_FORMAT", message="The optical disc cannot be safely appended.")
-    if report["reason"] is None and media["medium"] == "DVD+R":
-        report.update(reason="DVD_PLUS_R_TEST_ONLY", message="DVD+R append is available for dedicated test discs.")
+            if dvd_plus:
+                report.update(reason="DVD_PLUS_R_TEST_ONLY", message="DVD+R test append requires the original Session A files.")
+            else:
+                report.update(reason="UNSUPPORTED_FORMAT", message="The optical disc cannot be safely appended.")
     report["appendable"] = report["reason"] is None
     if history:
         report["history"] = probes

@@ -175,7 +175,7 @@ def check_workflow(work):
         report, prompt = browse("\n")
         assert "Ready for first write · DVD-R · 0 sessions · 0 files" in report
         assert "Drag files" in prompt and run_cli()["recorded_sessions"] == 0
-        drive.medium = "DVD+R"
+        drive.medium = "DVD+R DL"
         run_cli(third, status_code=1, reason="UNSUPPORTED_MEDIA")
         approve.assert_not_called()
         drive.medium = "DVD-R"
@@ -329,7 +329,7 @@ def check_plus_workflow(work):
         report = run_cli(reason="DVD_PLUS_R_TEST_ONLY")
         assert report["medium"] == "DVD+R" and report["blank"] and not report["appendable"]
         assert report["free_blocks"] == 2_295_104 and report["next_writable_lba"] == 0
-        run_cli(payload, status_code=1, reason="UNSUPPORTED_MEDIA")
+        run_cli(payload, status_code=1, reason="BLANK_DISC")
         drive.profile = 26
         report = run_cli("plan", "--blank-test-disc", status_code=1, reason="UNSUPPORTED_MEDIA")
         assert report["medium"] == "DVD+RW"
@@ -351,9 +351,14 @@ def check_plus_workflow(work):
         assert result["image_sha256"] == plan["image_sha256"] == drive.write_hashes[0]
         files, dirs = read_image(drive.disc, 0, drive.ranges)
         verify(files, dirs, SESSIONS[0], {}, drive.ranges[-1])
-        inspected = run_cli("inspect", reason="DVD_PLUS_R_TEST_ONLY")
-        assert not inspected["appendable"] and inspected["next_writable_lba"] == drive.addresses[1]
-        run_cli(payload, status_code=1, reason="UNSUPPORTED_MEDIA")
+        inspected = run_cli("inspect")
+        assert inspected["appendable"] and inspected["next_writable_lba"] == drive.addresses[1]
+        approve.return_value = False
+        report, prompt = browse(shlex.quote(str(payload)) + "\n")
+        assert "Ready to append · DVD+R" in report and "Drag files" in prompt
+        assert approve.call_args.args[0]["target_session"] == 2
+        assert "plan_path" not in run_cli(payload)
+        assert approve.call_args.args[0]["target_session"] == 2
         assert len(drive.write_hashes) == 1
 
         # Simulate the external writer inserting a second session before SameDisc continues.
@@ -376,6 +381,8 @@ def check_plus_workflow(work):
             disc_file.seek(first_file_lba * BLOCK)
             disc_file.write(bytes([original[0] ^ 1]))
         run_cli("plan", "--test-disc", *paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
+        assert not run_cli("inspect", reason="DVD_PLUS_R_TEST_ONLY")["appendable"]
+        run_cli(*paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
         with drive.disc.open("r+b") as disc_file:
             disc_file.seek(first_file_lba * BLOCK)
             disc_file.write(original)
@@ -384,6 +391,7 @@ def check_plus_workflow(work):
         assert append_plan["source_session"] == 2 and append_plan["target_lba"] == drive.addresses[2]
         assert (append_plan["retained_files"], append_plan["new_files"]) == (6, 2)
         assert len(drive.write_hashes) == 1
+        approve.return_value = True
         result = run_cli("append", "--plan", append_plan["plan_path"])
         assert result["status"] == "verified" and result["session"] == 3 and result["files"] == 8
         actual, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)

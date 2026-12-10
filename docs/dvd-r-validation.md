@@ -20,7 +20,7 @@ A、B、C 组沿用现有的 `work/cd-01-source/`，相对路径及预期摘要�
 
 ## 单层 DVD+R · 专用盘首刻试验
 
-`samedisc` 以当前 MMC 配置和整盘节点的介质类型核对 DVD+R。光驱状态有时会显示 DVD+RW，真实的 DVD+RW 继续作为可重写介质另行验证。单层 DVD+R 可用 `samedisc plan --blank-test-disc` 准备 4 个 A 组合成文件。计划核对空白状态、LBA 0、2,048 字节扇区、插入绑定和容量，并标记为实验。日常路径入口暂时仍由既有介质范围处理。 [xorriso 介质分类](https://manpages.debian.org/trixie/xorriso/xorriso.1.en.html)
+`samedisc` 以当前 MMC 配置和整盘节点的介质类型核对 DVD+R。光驱状态有时会显示 DVD+RW，真实的 DVD+RW 继续作为可重写介质另行验证。单层 DVD+R 可用 `samedisc plan --blank-test-disc` 准备 4 个 A 组合成文件。计划核对空白状态、LBA 0、2,048 字节扇区、插入绑定和容量，并标记为实验。核验过 A 组的盘可在日常入口拖文件续刻，也能直接传入路径。 [xorriso 介质分类](https://manpages.debian.org/trixie/xorriso/xorriso.1.en.html)
 
 首轮目标是确认原生写入保留正确起点、读回与计划镜像一致，以及设备仍报告可续写地址。用这一轮的实际容量变化核对暂用的保守预算。后续 DVD+R 续刻需按实际轨道形态和 Windows/Nero 读回独立验证。
 

@@ -144,16 +144,21 @@ def _disc_inputs(paths, previous, disc, *, source=None):
     return input_manifest(paths, previous, check_capacity=check_capacity)
 
 
+def _current_disc_with_dvd_plus():
+    try:
+        return current_disc()
+    except DiscStatusError as error:
+        if error.reason != "UNSUPPORTED_MEDIA" or error.medium not in DVD_PLUS_LABELS:
+            raise
+        snapshot = current_disc(allow_dvd_plus=True)
+        if snapshot[0]["medium"] != "DVD+R":
+            raise DiscStatusError("DISC_CHANGED", "The medium changed while checking the DVD+ profile.")
+        return snapshot
+
+
 def prepare_plan(paths, *, snapshot=None, fixture=True):
     if snapshot is None:
-        try:
-            snapshot = current_disc()
-        except DiscStatusError as error:
-            if not fixture or error.reason != "UNSUPPORTED_MEDIA" or error.medium not in DVD_PLUS_LABELS:
-                raise
-            snapshot = current_disc(allow_dvd_plus=True)
-            if snapshot[0]["medium"] != "DVD+R":
-                raise DiscStatusError("DISC_CHANGED", "The medium changed while checking the DVD+ profile.")
+        snapshot = _current_disc_with_dvd_plus() if fixture else current_disc()
     medium = snapshot[0]["medium"]
     if medium == "DVD+R" and not fixture:
         raise DiscStatusError("UNSUPPORTED_MEDIA", "DVD+R writing requires a dedicated test plan.", medium=medium)
@@ -224,12 +229,12 @@ def prepare_first_plan(paths=None):
 
 def prepare_selected(paths):
     try:
-        snapshot = current_disc()
+        snapshot = _current_disc_with_dvd_plus()
     except DiscStatusError as error:
-        if error.reason != "BLANK_DISC":
+        if error.reason != "BLANK_DISC" or error.medium == "DVD+R":
             raise
         return prepare_first_plan(paths)
-    return prepare_plan(paths, snapshot=snapshot, fixture=False)
+    return prepare_plan(paths, snapshot=snapshot, fixture=snapshot[0]["medium"] == "DVD+R")
 
 
 def burn_selected(paths, confirm, *, preparing=None):

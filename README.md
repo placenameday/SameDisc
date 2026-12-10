@@ -47,7 +47,7 @@ samedisc plan '/路径/会议 资料.pdf'
 
 单层 DVD-R 走相同入口。确认摘要会标明 DVD-R 刻录仍处于实验阶段。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
 
-单层 DVD+R 已通过专用盘首刻实测，可在确认盘上保留测试文件后准备专用续刻计划。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
+单层 DVD+R 已通过专用盘首刻和续刻实测。保有原始 A 组测试文件的盘可用日常入口续刻，确认时会显示实验提示。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
 
 分步测试时，可以先只准备第 1 段计划。
 

@@ -168,10 +168,8 @@ def emit_disc(result, ui, *, compact=False):
 def emit(result, json_output, *, compact=False):
     reason = result.get("reason")
     hint = HINTS.get(reason)
-    if reason == "DVD_PLUS_R_TEST_ONLY" or (reason == "BLANK_DISC" and result.get("medium") == "DVD+R"):
-        blank = reason == "BLANK_DISC" or result.get("blank")
-        hint = ("Use samedisc plan --blank-test-disc for a blank test disc." if blank
-                else "Use samedisc plan --test-disc with a verified Session A test disc.")
+    if result.get("medium") == "DVD+R" and (reason == "BLANK_DISC" or (reason == "DVD_PLUS_R_TEST_ONLY" and result.get("blank"))):
+        hint = "Use samedisc plan --blank-test-disc for a blank test disc."
     if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         verify = f"samedisc verify --plan {shlex.quote(str(result['plan_path']))}"
         if result["status"] == "awaiting_readback":
