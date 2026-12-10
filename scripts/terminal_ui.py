@@ -3,6 +3,7 @@
 from collections import defaultdict
 import os
 import shutil
+from time import monotonic
 
 
 TONES = {"title": "1;36", "good": "1;32", "warning": "1;33", "bad": "1;31", "muted": "2", "strong": "1"}
@@ -21,6 +22,12 @@ def byte_size(size):
     if size >= 1024:
         return f"{size / 1024:.1f} KiB"
     return f"{size:,} B"
+
+
+def elapsed_time(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 class Terminal:
@@ -94,7 +101,7 @@ class ProgressLine:
     def __init__(self, stream):
         self.ui = Terminal(stream)
         self.active = False
-        self.frame = 0
+        self.started_at = monotonic()
 
     @property
     def live(self):
@@ -114,27 +121,34 @@ class ProgressLine:
             except (OSError, ValueError):
                 pass
 
-    def show(self, message, percent=None):
+    def show(self, message, percent=None, *, elapsed=None):
+        self._render(message, min(99, percent or 0), elapsed)
+
+    def complete(self, *, elapsed=None):
+        self._render("Complete", 100, elapsed)
+
+    def _render(self, message, percent, elapsed):
+        clock = elapsed_time(monotonic() - self.started_at if elapsed is None else elapsed)
+        number = f"{percent:3d}%"
         try:
             if not self.live:
-                suffix = f" · {percent}%" if percent is not None else ""
-                arrow = self.ui.symbol("›", ">")
-                self.ui.line(f" {self.ui.style(arrow, 'title')}  {message}{suffix}", flush=True)
+                self.ui.line(f" {number}  {message}  {clock}", flush=True)
                 return
-            width = max(1, min(18, self.ui.width // 3))
-            if percent is None:
-                segment = min(3, width)
-                offset = self.frame % (width - segment + 1)
-                fill = self.ui.style(self.ui.symbol("━", "=") * segment, "title")
-                rest = self.ui.symbol("─", "-")
-                bar = rest * offset + fill + rest * (width - offset - segment)
-                label = message
-                self.frame += 1
+            columns = max(1, self.ui.width - 1)
+            available = columns - len(number) - len(clock) - 4
+            if available < 1:
+                row = f"{number}  {clock}"[:columns]
             else:
-                bar = self.ui.bar(percent, width)
-                label = f"{percent:3d}%  {message}"
-            label = label[:max(1, self.ui.width - width - 3)]
-            print(f"\r\033[2K {bar}  {label}", file=self.ui.stream, end="", flush=True)
+                phase_width = min(16, available)
+                phase = message
+                if len(phase) > phase_width:
+                    phase = phase[:phase_width - 1] + self.ui.symbol("…", ".")
+                phase = phase.ljust(phase_width)
+                bar_width = min(18, available - phase_width - 2)
+                row = f"{number}  {phase}  {clock}"
+                if bar_width > 0:
+                    row = f"{self.ui.bar(percent, bar_width)}  {row}"
+            print(f"\r{row}\033[K", file=self.ui.stream, end="", flush=True)
             self.active = True
         except (OSError, ValueError):
             # Terminal output can disappear while the drive is still running.

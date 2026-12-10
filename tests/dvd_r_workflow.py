@@ -138,6 +138,8 @@ def run_cli(*args, status_code=0, reason=None):
     report = json.loads(stdout.getvalue())
     assert status == status_code and report["reason"] == reason, report
     assert all(secret not in stdout.getvalue() + stderr.getvalue() for secret in (LABEL, "703251047", "新增 B.txt"))
+    if report["status"] in ("verify_failed", "write_unknown"):
+        assert "100%" not in stderr.getvalue()
     return report
 
 
@@ -275,8 +277,8 @@ def check_workflow(work):
         assert "Sessions  2 recorded" in report and "Files     6" in report and "新增 B.txt" in report
         assert "Write complete" in report and "Readback verified" in report and "Files on disc  7" in report
         assert "Next write LBA" not in report and "SHA-256" not in report
-        assert "37%  Writing data" in progress and "100%  Reading back" in progress
-        assert progress.split("\r\033[2K", 1)[1].count("\n") == 1
+        assert "35%  Writing" in progress and "99%  Reading back" in progress and "100%  Complete" in progress
+        assert progress.split("\r", 1)[1].count("\n") == 1
         files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
         verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])
         report = run_cli("inspect", "--history")

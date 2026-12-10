@@ -615,8 +615,11 @@ def verify_plan(plan_path, *, progress=None):
             native_exit = 0 if outcome.get("tool_completed") is True else outcome.get("native_exit")
             if native_exit is not None and type(native_exit) is not int:
                 raise CliError("INVALID_PLAN", "The recorded native write result is invalid.")
-            return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
-                                    progress=display)
+            result = _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
+                                      progress=display)
+            if result["status"] == "verified":
+                display.complete()
+            return result
     except CliError as error:
         if error.reason != "DEVICE_BUSY":
             raise

@@ -29,7 +29,11 @@ import write_worker
 
 def run_inline(plan_path, plan, progress, *, wait_for_disc):
     with physical._drive_lock() as lock_fd:
-        return physical._write_confirmed(plan_path, plan, lock_fd, progress, wait_for_disc=wait_for_disc)
+        result = physical._write_confirmed(plan_path, plan, lock_fd, write_worker.WriteProgress(progress.show),
+                                           wait_for_disc=wait_for_disc)
+        if result["status"] == "verified":
+            progress.complete()
+        return result
 
 
 class FileDrive:
@@ -253,22 +257,16 @@ os.write(1, b'Preparing track 1 ... [**  ] 12%\r'
     fd = os.open(work / "fake.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fallback = nullcontext() if terminal else mock.patch("physical.os.openpty", side_effect=OSError)
-        progress = StringIO()
-        with (fallback, mock.patch("physical.subprocess.Popen", side_effect=command) as launch,
-              ProgressLine(progress) as display):
-            display.ui.live = True
+        display = mock.Mock(live=True)
+        with fallback, mock.patch("physical.subprocess.Popen", side_effect=command) as launch:
             result = physical._burn_image(work / "fake.iso", fd, display)
     finally:
         os.close(fd)
     assert result.returncode == 0 and launch.call_count == 1
-    output = progress.getvalue()
-    assert "Writing data" in output and "Drive verification" in output
-    if terminal:
-        assert "12%  Preparing the drive" in output and "43%  Writing data" in output
-        assert "78%  Drive verification" in output
-    else:
-        assert "%" not in output
-    assert "raw-private-progress" not in output and "99%" not in output
+    assert display.show.call_args_list == ([mock.call("Writing"), mock.call("Preparing the drive", 12),
+                                            mock.call("Writing data", 43), mock.call("Drive verification", 78)]
+                                           if terminal else [mock.call("Writing"), mock.call("Writing data", None),
+                                                             mock.call("Drive verification", None)])
     assert signal.getsignal(signal.SIGINT) == original_handler
     print(f"PASS {'private terminal and native progress' if terminal else 'terminal allocation failure fallback'}"
           " with one writer launch that survives Ctrl-C")
@@ -310,6 +308,12 @@ def burn(path, lock_fd, progress):
 
 def readback(path, plan, *, native_exit, write_reason, progress):
     assert native_exit == 0
+    progress.show('Reading back', 0)
+    progress.show('Reading back', 100)
+    deadline = time.monotonic() + 10
+    while not (root / 'finish-readback').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.03)
     with (root / 'readback-done').open('x'):
         pass
     return {'status': 'verified', 'plan_id': plan['plan_id'], 'plan_path': str(path),
@@ -353,26 +357,30 @@ if input() == 'yes':
     try:
         os.write(master, b"yes\n")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
-            wait_for(lambda: status().get("phase") == "Finishing the current session")
+            wait_for(lambda: status().get("phase") == "Closing session")
             os.close(master)
             master = None
             assert controller.wait(timeout=5) == -signal.SIGHUP
             state = status()
-            assert state["status"] == "write_in_progress" and state["percent"] is None
-            assert state["last_write_percent"] == 42
-            with (mock.patch("write_worker.monotonic", return_value=state["phase_started"] + 3),
+            assert state["status"] == "write_in_progress" and state["percent"] == 80
+            start = write_worker.read_private_json(write_worker._state_path(state))["started_at"]
+            with (mock.patch("write_worker.monotonic", return_value=start + 3),
                   redirect_stdout(StringIO()) as output):
                 cli.main(["status"])
-            assert "Finishing the current session · Last write report 42% · 3s" in output.getvalue()
+            assert "80%" in output.getvalue() and "Closing session" in output.getvalue() and "00:00:03" in output.getvalue()
             with mock.patch("physical._load_ready", return_value={"plan_id": "a" * 64}):
                 assert physical.verify_plan(work / "ready.json")["status"] == "write_in_progress"
             (work / "finish-write").touch()
+            wait_for(lambda: status().get("percent") == 99)
+            (work / "finish-readback").touch()
             wait_for(lambda: status()["status"] == "verified")
+            assert status()["percent"] == 100
             assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
     finally:
         if master is not None:
             os.close(master)
         (work / "finish-write").touch(exist_ok=True)
+        (work / "finish-readback").touch(exist_ok=True)
         controller.wait(timeout=5)
     print("PASS closing a real PTY kills the observer; one simulated write and readback still finish")
 

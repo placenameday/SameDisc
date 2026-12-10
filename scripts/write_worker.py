@@ -28,6 +28,26 @@ from write_worker import worker_main
 raise SystemExit(worker_main(*sys.argv[3:]))
 """
 
+# The ranges represent completed work. Reserve 100% for the verified result.
+WRITE_STAGES = {
+    "Preparing to write": ("Checking", 0, 0),
+    "Checking the disc and image": ("Checking", 0, 0),
+    "Preparing the drive": ("Preparing", 5, 10),
+    "Writing": ("Writing", 10, 80),
+    physical.WRITING_DATA: ("Writing", 10, 80),
+    "Finishing the current session": ("Closing session", 80, 85),
+    "Drive verification": ("Drive check", 85, 89),
+    "Finishing the session": ("Finalizing", 89, 90),
+    "Waiting for disc": ("Waiting for disc", 90, 90),
+    "Reading back": ("Reading back", 90, 99),
+}
+
+
+def _write_position(phase, percent):
+    label, start, end = WRITE_STAGES.get(phase, ("Working", 0, 0))
+    fraction = max(0, min(100, percent or 0))
+    return label, start + (end - start) * fraction // 100
+
 
 def _save(path, state, *, durable=False):
     with NamedTemporaryFile(dir=path.parent, prefix=".write-", mode="w", encoding="utf-8", delete=False) as temp:
@@ -46,22 +66,13 @@ def _state_path(context):
     return physical._attempt_path(context).with_suffix(".status.json")
 
 
-def _running(context, phase, percent=None, *, phase_started=None, last_write_percent=None):
+def _running(context, phase, percent, started_at):
     return {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY", "phase": phase, "percent": percent,
-            "phase_started": monotonic() if phase_started is None else phase_started,
-            "last_write_percent": last_write_percent}
+            "started_at": started_at}
 
 
-def progress_label(state, *, elapsed=True):
-    phase = state["phase"]
-    write_percent = state.get("last_write_percent")
-    if state.get("percent") is None and write_percent is not None:
-        phase += f" · Last write report {write_percent}%"
-    if elapsed and (started := state.get("phase_started")) is not None:
-        seconds = int(monotonic() - started)
-        if seconds > 0:
-            phase += f" · {seconds}s"
-    return phase
+def _elapsed(started_at):
+    return max(0, int(monotonic() - started_at))
 
 
 def _incomplete(context):
@@ -89,29 +100,32 @@ def latest_write():
         except CliError as error:
             if error.reason != "DEVICE_BUSY":
                 raise
+    if state["status"] == "write_in_progress":
+        if "started_at" in state:
+            state["elapsed_seconds"] = _elapsed(state.pop("started_at"))
+        else:
+            # A previous build may still be writing with a phase-local percentage.
+            phase, percent = _write_position(state["phase"].partition(" · ")[0], state["percent"])
+            state = {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY",
+                     "phase": phase, "percent": percent}
     return state
 
 
-class SavedProgress:
+class WriteProgress:
     live = True
 
-    def __init__(self, context, path):
-        self.context = context
-        self.path = path
+    def __init__(self, publish):
+        self.publish = publish
         self.last_update = None
-        self.phase_started = None
-        self.last_write_percent = None
+        self.percent = 0
 
     def show(self, message, percent=None):
-        update = message, percent
+        phase, position = _write_position(message, percent)
+        self.percent = max(self.percent, position)
+        update = phase, self.percent
         if update != self.last_update:
-            if percent is not None and message in ("Writing", physical.WRITING_DATA):
-                self.last_write_percent = percent
-            if self.last_update is None or message != self.last_update[0]:
-                self.phase_started = monotonic()
             try:
-                _save(self.path, _running(self.context, *update, phase_started=self.phase_started,
-                                           last_write_percent=self.last_write_percent))
+                self.publish(*update)
             except OSError:
                 # Losing progress output must never interrupt a write.
                 return
@@ -149,22 +163,26 @@ def _observe(worker, context, state_path, progress):
         if state["status"] == "write_in_progress":
             if finished:
                 return _incomplete(context)
-            update = progress_label(state, elapsed=progress.live), state["percent"]
+            elapsed = _elapsed(state["started_at"])
+            update = state["phase"], state["percent"], elapsed if progress.live else None
             if update != displayed:
-                progress.show(*update)
+                progress.show(state["phase"], state["percent"], elapsed=elapsed)
                 displayed = update
         elif finished:
+            if state["status"] == "verified":
+                progress.complete(elapsed=state["elapsed_seconds"])
             return state
         sleep(0.15)
 
 
 def run_confirmed(plan_path, plan, progress, *, wait_for_disc):
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"]}
+    started_at = monotonic()
     with physical._ignore_terminal_interrupts():
         with physical._drive_lock() as lock_fd:
             physical._ensure_unused(plan)
             state_path = _state_path(context)
-            _save(state_path, _running(context, "Preparing to write"), durable=True)
+            _save(state_path, _running(context, "Checking", 0, started_at), durable=True)
             _save(physical._application_root() / "last-write.json", context, durable=True)
             try:
                 worker = _start(plan_path, plan["plan_id"], lock_fd, wait_for_disc)
@@ -191,12 +209,13 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     context = {"plan_path": path, "plan_id": plan_id}
     state_path = _state_path(context)
+    started_at = read_private_json(state_path)["started_at"]
+    progress = WriteProgress(lambda phase, percent: _save(state_path, _running(context, phase, percent, started_at)))
     try:
         plan = physical._load_ready(plan_path)
         if plan["plan_id"] != plan_id:
             raise CliError("PLAN_CHANGED", "The approved plan changed before writing.")
-        result = physical._write_confirmed(plan_path, plan, lock_fd, SavedProgress(context, state_path),
-                                           wait_for_disc=wait == "1")
+        result = physical._write_confirmed(plan_path, plan, lock_fd, progress, wait_for_disc=wait == "1")
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
         details = error.details if isinstance(error, CliError) else {}
@@ -210,5 +229,7 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
             reason, message = "COMMAND_FAILED", "SameDisc could not complete the approved write."
         status = "write_unknown" if physical._attempt_path(context).exists() else "rejected"
         result = {**context, **details, "status": status, "reason": reason, "message": message}
+    result["percent"] = 100 if result["status"] == "verified" else progress.percent
+    result["elapsed_seconds"] = _elapsed(started_at)
     _save(state_path, result, durable=True)
     return 0

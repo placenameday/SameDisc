@@ -18,7 +18,7 @@ from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
-from terminal_ui import Terminal, byte_size, text_value
+from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
 
 VERSION = "0.1.0-alpha.2.dev0"
@@ -186,20 +186,21 @@ def emit(result, json_output):
         ui.heading("Drive busy")
         ui.status("A disc write or readback is in progress. Keep the drive connected.", "warning")
         if result.get("phase"):
-            from write_worker import progress_label
-
-            phase = progress_label(result)
-            percent = result.get("percent")
-            ui.rows(("Progress", phase if percent is None else f"{phase} · {percent}%"))
+            rows = [("Progress", f"{result['percent']}%"), ("Stage", result["phase"])]
+            if "elapsed_seconds" in result:
+                rows.append(("Elapsed", elapsed_time(result["elapsed_seconds"])))
+            ui.rows(*rows)
     elif result["status"] == "no_write":
         Terminal(sys.stdout).status("No background write recorded.", "warning")
     elif result["status"] == "verified" and "image_path" not in result:
         ui = Terminal(sys.stdout)
         ui.heading("Write complete")
         ui.status("Readback verified · Disc remains open")
-        ui.rows(("Session", f"{result['session']} · {result.get('medium', 'Optical disc')}"),
-                ("Files on disc", result["files"]),
-                ("Free", byte_size(result["free_blocks"] * BLOCK)))
+        rows = [("Session", f"{result['session']} · {result.get('medium', 'Optical disc')}"),
+                ("Files on disc", result["files"]), ("Free", byte_size(result["free_blocks"] * BLOCK))]
+        if "elapsed_seconds" in result:
+            rows.append(("Elapsed", elapsed_time(result["elapsed_seconds"])))
+        ui.rows(*rows)
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
                     "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}

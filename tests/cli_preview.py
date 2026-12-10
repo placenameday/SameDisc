@@ -165,23 +165,38 @@ def check_terminal_output():
         ui.heading("Disc overview")
         ui.directory([("资料", True, 0), ("资料/说明.txt", False, 24)])
         progress = ProgressLine(stream)
-        progress.show("Writing")
-        progress.show("Writing", 37)
-        progress.show("Waiting for disc")
-        progress.show("Reading back", 100)
+        progress.show("Checking", 0, elapsed=0)
+        progress.show("Writing", 37, elapsed=18)
+        progress.show("Waiting for disc", 90, elapsed=24)
+        progress.show("Reading back", 100, elapsed=26)
+        assert "100%" not in stream.getvalue()
+        progress.complete(elapsed=27)
         progress.finish()
         report = stream.getvalue()
         assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt  24 B" in report
-        assert "\r\033[2K" in report and "37%" in report and report.endswith("\n")
-        assert report.split("\r\033[2K", 1)[1].count("\n") == 1
-        assert "\033[" not in report.replace("\r\033[2K", "")
+        frames = report.strip("\n").split("\r")[1:]
+        assert all(frame.endswith("\033[K") and "\n" not in frame for frame in frames)
+        assert len({len(frame) for frame in frames}) == 1
+        assert "37%  Writing" in frames[1] and frames[1].endswith("00:00:18\033[K")
+        assert "90%  Waiting for disc" in frames[2] and frames[2].endswith("00:00:24\033[K")
+        assert "99%  Reading back" in frames[3] and "100%  Complete" in frames[4]
+        assert "\033[" not in report.replace("\033[K", "")
+
+    with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "32", "NO_COLOR": "1"}):
+        stream = Console()
+        progress = ProgressLine(stream)
+        progress.show("Writing", 37, elapsed=18)
+        progress.show("Waiting for disc", 90, elapsed=24)
+        frames = [frame.removesuffix("\033[K") for frame in stream.getvalue().split("\r")[1:]]
+        assert len(frames[0]) == len(frames[1]) < 32
+        assert frames[0].endswith("00:00:18") and frames[1].endswith("00:00:24")
 
     for stream in (Console(), StringIO()):
         with mock.patch.dict(os.environ, {"TERM": "dumb", "COLUMNS": "32"}):
             Terminal(stream).heading("Disc overview")
             ProgressLine(stream).show("Writing", 37)
         plain = stream.getvalue()
-        assert "*  SameDisc" in plain and "Writing · 37%" in plain and "\033[" not in plain
+        assert "*  SameDisc" in plain and "37%  Writing" in plain and "\033[" not in plain
     print("PASS terminal hierarchy, CJK tree, in-place progress, NO_COLOR and plain-text rendering")
 
 
