@@ -18,6 +18,7 @@ MODULES = (
     "scripts/cli_plan.py",
     "scripts/dedicated_cd.py",
     "scripts/disc_diagnostics.py",
+    "scripts/finder_view.py",
     "scripts/iso9660.py",
     "scripts/joliet_names.py",
     "scripts/physical.py",

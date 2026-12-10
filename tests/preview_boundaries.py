@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for device privacy and input rejection."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import errno
 from hashlib import sha256
 from io import StringIO
@@ -11,12 +11,14 @@ from pathlib import Path
 import plistlib
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import mock
 
 from offline_sessions import BLOCK, InvalidImage
 import cd_device
 import cli
 import cli_plan
+import finder_view
 from append_image import build_append_image
 from fixture_disc import NEXT_LBA, make_disc, read_disc
 from iso9660 import Entry
@@ -192,8 +194,71 @@ def check_image_boundaries(work):
     print("PASS core rejects conflicting names and boot records; fixture remains isolated from devices")
 
 
+def check_finder_view(work):
+    track = cd_device.Track(4, 4, 7680, 464, 1, False, False, None)
+    disc = ({"whole_disk": "disk4", "medium": "DVD+R"}, [track], None)
+    entries = {"记录.txt": Entry(7780, 3, False)}
+    old = str(work / "First")
+    calls = []
+    current = old
+    fail_mount = False
+
+    def run(command, **kwargs):
+        nonlocal current
+        argv = tuple(command)
+        calls.append(argv)
+        status = 0
+        if argv == ("/usr/bin/sudo", "-v"):
+            pass
+        elif argv == ("/usr/sbin/diskutil", "unmount", "/dev/disk4"):
+            current = None
+        elif argv[:8] == ("/usr/bin/sudo", "-n", "/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", "7680"):
+            assert argv[8] == "/dev/disk4" and Path(argv[9]).parent == work
+            if fail_mount:
+                status = 1
+            else:
+                current = argv[9]
+                (Path(current) / "记录.txt").write_bytes(b"ABC")
+        elif argv == ("/usr/bin/open", "-a", "Finder", current):
+            pass
+        elif argv == ("/usr/sbin/diskutil", "mount", "readOnly", "/dev/disk4"):
+            current = old
+        else:
+            raise AssertionError(argv)
+        return subprocess.CompletedProcess(argv, status)
+
+    def execute():
+        with redirect_stdout(StringIO()) as output:
+            status = cli.main(["open", "--json"])
+        return status, json.loads(output.getvalue())
+
+    with (mock.patch.object(finder_view, "_drive_lock", return_value=nullcontext()),
+          mock.patch.object(finder_view, "_application_root", return_value=work),
+          mock.patch.object(finder_view, "current_disc", return_value=disc),
+          mock.patch.object(finder_view, "disk_info", side_effect=lambda _: {"MountPoint": current}),
+          mock.patch.object(finder_view, "_read_track", return_value=nullcontext()),
+          mock.patch.object(finder_view, "_capture", return_value=({}, entries, [])),
+          mock.patch("os.path.ismount", side_effect=lambda path: str(path) == current),
+          mock.patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
+          mock.patch("subprocess.run", side_effect=run),
+          mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), redirect_stderr(StringIO())):
+        status, report = execute()
+        assert status == 0 and (report["status"], report["session"], report["files"], report["read_only"]) == ("opened", 4, 1, True)
+        assert execute() == (status, report)
+        assert calls.count(("/usr/bin/sudo", "-v")) == 1
+
+        current = old
+        fail_mount = True
+        status, report = execute()
+        assert status == 1 and report["reason"] == "MOUNT_FAILED" and current == old
+        assert calls[-1] == ("/usr/sbin/diskutil", "mount", "readOnly", "/dev/disk4")
+    print("PASS Finder opens the verified latest session read-only, reuses it and restores the default view on failure")
+
+
 if __name__ == "__main__":
     check_devices()
     check_disc_failures()
     with TemporaryDirectory(prefix="samedisc-boundaries-") as directory:
         check_image_boundaries(Path(directory))
+    with TemporaryDirectory(prefix="samedisc-finder-view-") as directory:
+        check_finder_view(Path(directory))

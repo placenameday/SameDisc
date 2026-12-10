@@ -26,6 +26,6 @@ A、B、C 组沿用现有的 `work/cd-01-source/`，相对路径及预期摘要�
 
 一次专用盘首刻已通过。轨道从 LBA 0 起，共 464 块。镜像的 188 块完整匹配，Mac 挂载后 4 个合成文件的 SHA-256 全部通过。下一可写地址为 2512。Windows 资源管理器可读第 1 段，Nero 在 LBA 2512 成功追加第 2 段。SameDisc 只读核验最新的 Joliet 目录，确认 4 个原文件保留且新增文件可读。
 
-在这张 DVD+R 上，Finder 自动挂载的卷仍显示第 1 段。SameDisc 可从盘面列出并核验最新目录。macOS 的 `mount_cd9660` 支持按起始扇区指定会话，需单独验证其在这张盘上的挂载行为。 [macOS 挂载手册](https://keith.github.io/xcode-man-pages/mount_cd9660.8.html)
+在这张 DVD+R 上，Finder 自动挂载的卷仍显示第 1 段。SameDisc 可从盘面列出并核验最新目录。`samedisc open` 用 macOS 的 `mount_cd9660` 按最新起始扇区做临时只读挂载，并打开 Finder。第一次切换视图时由 macOS 请求管理员权限。若验证失败，会尝试恢复默认挂载。当前已用模拟设备核对挂载、目录校验和恢复行为，实体盘的指定会话挂载待验证。 [macOS 挂载手册](https://keith.github.io/xcode-man-pages/mount_cd9660.8.html)
 
 `samedisc plan --test-disc <新增路径…>` 为专用 DVD+R 准备续刻计划。它核验第 1 段 A 组文件以及最新目录对它们的引用，再按当前下一可写地址生成镜像。SameDisc 已在 LBA 5168 接续 Nero 写入第 3 段。写后核对镜像和 7 个文件，包括 5 个原文件和 2 个新增合成文件。下一可写地址为 7680。Finder 默认挂载仍显示第 1 段，第三段的 Windows/Nero 读回待验。

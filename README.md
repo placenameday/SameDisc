@@ -49,6 +49,8 @@ samedisc plan '/路径/会议 资料.pdf'
 
 单层 DVD+R 已通过专用盘首刻和续刻实测。保有原始 A 组测试文件的盘可用日常入口续刻，确认时会显示实验提示。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
 
+如果 Finder 显示的是 DVD 上较早的会话，运行 `samedisc open`。SameDisc 会核验最新会话，在 macOS 的管理员提示通过后只读挂载，并在 Finder 打开。重新插盘后可以再次运行这条命令。
+
 分步测试时，可以先只准备第 1 段计划。
 
 ```sh

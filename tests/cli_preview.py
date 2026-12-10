@@ -127,7 +127,7 @@ def check_bundle(work):
             "__main__.py", "LICENSE", "append_image.py", "cd_device.py", "check_cd01.py",
             "cli.py", "cli_plan.py", "dedicated_cd.py", "disc_diagnostics.py", "iso9660.py",
             "joliet_names.py", "physical.py", "session_image.py", "fixture_disc.py", "sessions.py",
-            "progress_eta.py", "terminal_ui.py", "write_worker.py",
+            "progress_eta.py", "terminal_ui.py", "write_worker.py", "finder_view.py",
         }
     env = {**os.environ, "HOME": str(work / "home"), "TMPDIR": str(work),
            "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}

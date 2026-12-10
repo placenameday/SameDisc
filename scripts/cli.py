@@ -22,7 +22,7 @@ from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
 
 VERSION = "0.1.0-alpha.2.dev0"
-COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status"}
+COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status", "open"}
 
 SELECTION_HINTS = {
     "INVALID_SELECTION": "Drag the files again to select them.",
@@ -97,7 +97,8 @@ def arguments():
     verify = subparsers.add_parser("verify", help="Read back a previously attempted session")
     verify.add_argument("--plan", type=Path, required=True)
     status = subparsers.add_parser("status", help="Show the progress or result of the last write")
-    for command in (burn, inspect, plan, build, append, verify, status):
+    finder = subparsers.add_parser("open", help="Open the latest data DVD session in Finder")
+    for command in (burn, inspect, plan, build, append, verify, status, finder):
         command.add_argument("--json", action="store_true", help="Print one versioned JSON result")
     return parser
 
@@ -226,6 +227,8 @@ def emit(result, json_output, *, compact=False):
         emit_dedicated_summary(result, sys.stdout, details=True)
     elif result["status"] == "cancelled":
         Terminal(sys.stdout).status("Operation cancelled.", "warning")
+    elif result["status"] == "opened":
+        Terminal(sys.stdout).status("Opened in Finder", details=(f"Session {result['session']}", "Read-only"))
     elif result["status"] == "not_written":
         ui = Terminal(sys.stdout)
         ui.heading("Write stopped")
@@ -474,5 +477,8 @@ def execute_command(args):
     if args.command == "status":
         from write_worker import latest_write
         return latest_write()
+    if args.command == "open":
+        from finder_view import open_latest_dvd
+        return open_latest_dvd()
     from physical import verify_plan
     return verify_plan(args.plan.absolute())
