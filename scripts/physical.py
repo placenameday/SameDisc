@@ -27,6 +27,7 @@ from cli_plan import (
 from dedicated_cd import ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, verify_written
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
+from progress_eta import ReadbackProgress
 from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
 from terminal_ui import ProgressLine
@@ -616,7 +617,7 @@ def verify_plan(plan_path, *, progress=None):
             if native_exit is not None and type(native_exit) is not int:
                 raise CliError("INVALID_PLAN", "The recorded native write result is invalid.")
             result = _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
-                                      progress=display)
+                                      progress=ReadbackProgress(display))
             if result["status"] == "verified":
                 display.complete()
             return result

@@ -21,6 +21,7 @@ MODULES = (
     "scripts/iso9660.py",
     "scripts/joliet_names.py",
     "scripts/physical.py",
+    "scripts/progress_eta.py",
     "scripts/session_image.py",
     "scripts/terminal_ui.py",
     "scripts/write_worker.py",

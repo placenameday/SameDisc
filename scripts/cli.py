@@ -187,8 +187,8 @@ def emit(result, json_output):
         ui.status("A disc write or readback is in progress. Keep the drive connected.", "warning")
         if result.get("phase"):
             rows = [("Progress", f"{result['percent']}%"), ("Stage", result["phase"])]
-            if "elapsed_seconds" in result:
-                rows.append(("Elapsed", elapsed_time(result["elapsed_seconds"])))
+            remaining = result.get("remaining_seconds")
+            rows.append(("ETA", "Estimating" if remaining is None else f"~{elapsed_time(remaining)}"))
             ui.rows(*rows)
     elif result["status"] == "no_write":
         Terminal(sys.stdout).status("No background write recorded.", "warning")

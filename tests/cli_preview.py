@@ -118,7 +118,7 @@ def check_bundle(work):
             "__main__.py", "LICENSE", "append_image.py", "cd_device.py", "check_cd01.py",
             "cli.py", "cli_plan.py", "dedicated_cd.py", "disc_diagnostics.py", "iso9660.py",
             "joliet_names.py", "physical.py", "session_image.py", "fixture_disc.py", "sessions.py",
-            "terminal_ui.py", "write_worker.py",
+            "progress_eta.py", "terminal_ui.py", "write_worker.py",
         }
     env = {**os.environ, "HOME": str(work / "home"), "TMPDIR": str(work),
            "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}
@@ -165,31 +165,32 @@ def check_terminal_output():
         ui.heading("Disc overview")
         ui.directory([("资料", True, 0), ("资料/说明.txt", False, 24)])
         progress = ProgressLine(stream)
-        progress.show("Checking", 0, elapsed=0)
-        progress.show("Writing", 37, elapsed=18)
-        progress.show("Waiting for disc", 90, elapsed=24)
-        progress.show("Reading back", 100, elapsed=26)
+        progress.show("Checking", 0)
+        progress.show("Writing", 37, remaining=48)
+        progress.show("Waiting for disc", 90, remaining=24)
+        progress.show("Reading back", 100)
         assert "100%" not in stream.getvalue()
-        progress.complete(elapsed=27)
+        progress.complete()
         progress.finish()
         report = stream.getvalue()
         assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt  24 B" in report
         frames = report.strip("\n").split("\r")[1:]
         assert all(frame.endswith("\033[K") and "\n" not in frame for frame in frames)
         assert len({len(frame) for frame in frames}) == 1
-        assert "37%  Writing" in frames[1] and frames[1].endswith("00:00:18\033[K")
-        assert "90%  Waiting for disc" in frames[2] and frames[2].endswith("00:00:24\033[K")
+        assert frames[0].endswith("--:--:--\033[K")
+        assert "37%  Writing" in frames[1] and frames[1].endswith("~00:00:48\033[K")
+        assert "90%  Waiting for disc" in frames[2] and frames[2].endswith("~00:00:24\033[K")
         assert "99%  Reading back" in frames[3] and "100%  Complete" in frames[4]
         assert "\033[" not in report.replace("\033[K", "")
 
     with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "32", "NO_COLOR": "1"}):
         stream = Console()
         progress = ProgressLine(stream)
-        progress.show("Writing", 37, elapsed=18)
-        progress.show("Waiting for disc", 90, elapsed=24)
+        progress.show("Writing", 37, remaining=48)
+        progress.show("Waiting for disc", 90, remaining=24)
         frames = [frame.removesuffix("\033[K") for frame in stream.getvalue().split("\r")[1:]]
         assert len(frames[0]) == len(frames[1]) < 32
-        assert frames[0].endswith("00:00:18") and frames[1].endswith("00:00:24")
+        assert frames[0].endswith("~00:00:48") and frames[1].endswith("~00:00:24")
 
     for stream in (Console(), StringIO()):
         with mock.patch.dict(os.environ, {"TERM": "dumb", "COLUMNS": "32"}):

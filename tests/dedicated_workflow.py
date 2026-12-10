@@ -23,13 +23,17 @@ from cli_plan import CliError
 import dedicated_cd
 from fixture_disc import FREE_BLOCKS, NEXT_LBA, make_disc, raw_sector, read_disc
 import physical
+from progress_eta import WriteEstimate, remaining_seconds
 from terminal_ui import ProgressLine
 import write_worker
 
 
 def run_inline(plan_path, plan, progress, *, wait_for_disc):
+    def publish(phase, percent, estimate):
+        progress.show(phase, percent, remaining=remaining_seconds(estimate))
+
     with physical._drive_lock() as lock_fd:
-        result = physical._write_confirmed(plan_path, plan, lock_fd, write_worker.WriteProgress(progress.show),
+        result = physical._write_confirmed(plan_path, plan, lock_fd, write_worker.WriteProgress(publish),
                                            wait_for_disc=wait_for_disc)
         if result["status"] == "verified":
             progress.complete()
@@ -317,7 +321,7 @@ def readback(path, plan, *, native_exit, write_reason, progress):
     with (root / 'readback-done').open('x'):
         pass
     return {'status': 'verified', 'plan_id': plan['plan_id'], 'plan_path': str(path),
-            'files': 1, 'session': 1, 'free_blocks': 100}
+            'files': 1, 'session': 1, 'free_blocks': 100, 'native_exit': native_exit}
 
 physical._burn_image = burn
 physical._readback_status = readback
@@ -355,26 +359,31 @@ if input() == 'yes':
                                   env={**os.environ, "HOME": str(home), "PYTHONPATH": module_path})
     os.close(slave)
     try:
-        os.write(master, b"yes\n")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            history_path = physical._application_root() / "write-timings.json"
+            key, _ = write_worker._history(history_path, {"disc": {}})
+            write_worker._save(history_path, [{"key": key, "blocks": 1, "closing": 20, "readback": 20}])
+            os.write(master, b"yes\n")
             wait_for(lambda: status().get("phase") == "Closing session")
             os.close(master)
             master = None
             assert controller.wait(timeout=5) == -signal.SIGHUP
             state = status()
             assert state["status"] == "write_in_progress" and state["percent"] == 80
-            start = write_worker.read_private_json(write_worker._state_path(state))["started_at"]
-            with (mock.patch("write_worker.monotonic", return_value=start + 3),
+            assert 1 <= state["remaining_seconds"] <= 40
+            deadline, _ = write_worker.read_private_json(write_worker._state_path(state))["estimate"]
+            with (mock.patch("write_worker.monotonic", return_value=deadline - 37),
                   redirect_stdout(StringIO()) as output):
                 cli.main(["status"])
-            assert "80%" in output.getvalue() and "Closing session" in output.getvalue() and "00:00:03" in output.getvalue()
+            assert "80%" in output.getvalue() and "Closing session" in output.getvalue() and "~00:00:37" in output.getvalue()
             with mock.patch("physical._load_ready", return_value={"plan_id": "a" * 64}):
                 assert physical.verify_plan(work / "ready.json")["status"] == "write_in_progress"
             (work / "finish-write").touch()
             wait_for(lambda: status().get("percent") == 99)
             (work / "finish-readback").touch()
             wait_for(lambda: status()["status"] == "verified")
-            assert status()["percent"] == 100
+            assert status()["percent"] == 100 and status()["remaining_seconds"] == 0
+            wait_for(lambda: len(write_worker._history(history_path, {"disc": {}})[1]) == 2)
             assert (work / "burn-started").is_file() and (work / "readback-done").is_file()
     finally:
         if master is not None:
@@ -383,6 +392,37 @@ if input() == 'yes':
         (work / "finish-readback").touch(exist_ok=True)
         controller.wait(timeout=5)
     print("PASS closing a real PTY kills the observer; one simulated write and readback still finish")
+
+
+def test_write_estimate():
+    history = [{"blocks": 100, "closing": 12, "readback": 20},
+               {"blocks": 200, "closing": 8, "readback": 20},
+               {"blocks": 10_000, "closing": 200, "readback": 200},
+               {"blocks": 200, "closing": "invalid", "readback": 20}]
+    calibrated = WriteEstimate(200, history)
+    uncalibrated = WriteEstimate(200)
+    for now, percent in ((0, 10), (2, 20), (4, 30)):
+        writing = calibrated.observe("Writing", percent, now)
+        assert uncalibrated.observe("Writing", percent, now) is None
+        if now < 4:
+            assert writing is None
+    assert remaining_seconds(writing, 4) == 54
+    assert remaining_seconds(writing, 6) == 52
+    assert remaining_seconds(writing, 13) is None
+    closing = calibrated.observe("Closing session", None, 20)
+    assert remaining_seconds(closing, 24) == 36
+    assert remaining_seconds(closing, 31) is None
+    for now, percent in ((30, 10), (32, 20), (34, 30)):
+        reading = calibrated.observe("Reading back", percent, now)
+        measured = uncalibrated.observe("Reading back", percent, now)
+        if now < 34:
+            assert measured is None and remaining_seconds(reading, now) == 60 - now
+        else:
+            assert reading == measured
+    assert remaining_seconds(reading, 34) == 14
+    assert calibrated.observe("Reading back", 100, 48) is None
+    assert calibrated.completed_sample(50) == {"blocks": 200, "closing": 10, "readback": 20}
+    print("PASS ETA learns from comparable writes and measured progress, then expires when stale")
 
 
 def test_first_session(work):
@@ -595,6 +635,7 @@ def test_default_burn(work):
 
 
 if __name__ == "__main__":
+    test_write_estimate()
     with TemporaryDirectory(prefix="samedisc-close-test-") as folder:
         test_terminal_close(Path(folder))
     with mock.patch.object(write_worker, "run_confirmed", side_effect=run_inline):

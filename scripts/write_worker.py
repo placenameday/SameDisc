@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from cli_plan import CliError, read_private_json
 from iso9660 import InvalidImage
 from joliet_names import JolietNameError
 import physical
+from progress_eta import WriteEstimate, remaining_seconds
 
 
 WORKER_ENTRY = """
@@ -66,9 +68,24 @@ def _state_path(context):
     return physical._attempt_path(context).with_suffix(".status.json")
 
 
-def _running(context, phase, percent, started_at):
+def _running(context, phase, percent, started_at, estimate=None):
     return {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY", "phase": phase, "percent": percent,
-            "started_at": started_at}
+            "started_at": started_at, "estimate": estimate}
+
+
+def _history(path, plan):
+    disc = plan["disc"]
+    drive = disc.get("drive", {})
+    comparable = [disc.get("medium"), disc.get("session", 0) == 0,
+                  drive.get("vendor"), drive.get("model"), drive.get("firmware"), drive.get("bus")]
+    key = sha256(json.dumps(comparable).encode("ascii")).hexdigest()
+    try:
+        records = read_private_json(path)
+    except (CliError, OSError):
+        records = []
+    if not isinstance(records, list):
+        records = []
+    return key, [item for item in records[-20:] if isinstance(item, dict)]
 
 
 def _elapsed(started_at):
@@ -103,11 +120,12 @@ def latest_write():
     if state["status"] == "write_in_progress":
         if "started_at" in state:
             state["elapsed_seconds"] = _elapsed(state.pop("started_at"))
+            state["remaining_seconds"] = remaining_seconds(state.pop("estimate", None), monotonic())
         else:
             # A previous build may still be writing with a phase-local percentage.
             phase, percent = _write_position(state["phase"].partition(" · ")[0], state["percent"])
             state = {**context, "status": "write_in_progress", "reason": "DEVICE_BUSY",
-                     "phase": phase, "percent": percent}
+                     "phase": phase, "percent": percent, "remaining_seconds": None}
     return state
 
 
@@ -118,11 +136,13 @@ class WriteProgress:
         self.publish = publish
         self.last_update = None
         self.percent = 0
+        self.estimator = WriteEstimate()
 
     def show(self, message, percent=None):
         phase, position = _write_position(message, percent)
         self.percent = max(self.percent, position)
-        update = phase, self.percent
+        estimate = self.estimator.observe(phase, percent, monotonic())
+        update = phase, self.percent, estimate
         if update != self.last_update:
             try:
                 self.publish(*update)
@@ -163,14 +183,14 @@ def _observe(worker, context, state_path, progress):
         if state["status"] == "write_in_progress":
             if finished:
                 return _incomplete(context)
-            elapsed = _elapsed(state["started_at"])
-            update = state["phase"], state["percent"], elapsed if progress.live else None
+            remaining = remaining_seconds(state.get("estimate"), monotonic())
+            update = state["phase"], state["percent"], remaining if progress.live else None
             if update != displayed:
-                progress.show(state["phase"], state["percent"], elapsed=elapsed)
+                progress.show(state["phase"], state["percent"], remaining=remaining)
                 displayed = update
         elif finished:
             if state["status"] == "verified":
-                progress.complete(elapsed=state["elapsed_seconds"])
+                progress.complete()
             return state
         sleep(0.15)
 
@@ -210,11 +230,15 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
     context = {"plan_path": path, "plan_id": plan_id}
     state_path = _state_path(context)
     started_at = read_private_json(state_path)["started_at"]
-    progress = WriteProgress(lambda phase, percent: _save(state_path, _running(context, phase, percent, started_at)))
+    progress = WriteProgress(lambda phase, percent, estimate: _save(
+        state_path, _running(context, phase, percent, started_at, estimate)))
     try:
         plan = physical._load_ready(plan_path)
         if plan["plan_id"] != plan_id:
             raise CliError("PLAN_CHANGED", "The approved plan changed before writing.")
+        history_path = physical._application_root() / "write-timings.json"
+        history_key, records = _history(history_path, plan)
+        progress.estimator = WriteEstimate(plan["image_blocks"], (item for item in records if item.get("key") == history_key))
         result = physical._write_confirmed(plan_path, plan, lock_fd, progress, wait_for_disc=wait == "1")
     except (CliError, InvalidImage, OSError, subprocess.SubprocessError, ParseError,
             plistlib.InvalidFileException, RecursionError) as error:
@@ -231,5 +255,13 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
         result = {**context, **details, "status": status, "reason": reason, "message": message}
     result["percent"] = 100 if result["status"] == "verified" else progress.percent
     result["elapsed_seconds"] = _elapsed(started_at)
+    if result["status"] == "verified":
+        result["remaining_seconds"] = 0
     _save(state_path, result, durable=True)
+    if result["status"] == "verified" and result.get("native_exit") == 0:
+        if sample := progress.estimator.completed_sample(monotonic()):
+            try:
+                _save(history_path, [*records[-19:], {"key": history_key, **sample}], durable=True)
+            except OSError:
+                pass
     return 0

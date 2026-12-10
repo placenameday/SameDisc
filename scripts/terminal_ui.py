@@ -3,7 +3,6 @@
 from collections import defaultdict
 import os
 import shutil
-from time import monotonic
 
 
 TONES = {"title": "1;36", "good": "1;32", "warning": "1;33", "bad": "1;31", "muted": "2", "strong": "1"}
@@ -101,7 +100,6 @@ class ProgressLine:
     def __init__(self, stream):
         self.ui = Terminal(stream)
         self.active = False
-        self.started_at = monotonic()
 
     @property
     def live(self):
@@ -121,14 +119,14 @@ class ProgressLine:
             except (OSError, ValueError):
                 pass
 
-    def show(self, message, percent=None, *, elapsed=None):
-        self._render(message, min(99, percent or 0), elapsed)
+    def show(self, message, percent=None, *, remaining=None):
+        clock = " --:--:--" if remaining is None else f"~{elapsed_time(remaining)}"
+        self._render(message, min(99, percent or 0), clock)
 
-    def complete(self, *, elapsed=None):
-        self._render("Complete", 100, elapsed)
+    def complete(self):
+        self._render("Complete", 100, " 00:00:00")
 
-    def _render(self, message, percent, elapsed):
-        clock = elapsed_time(monotonic() - self.started_at if elapsed is None else elapsed)
+    def _render(self, message, percent, clock):
         number = f"{percent:3d}%"
         try:
             if not self.live:
