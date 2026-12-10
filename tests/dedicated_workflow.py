@@ -651,7 +651,8 @@ def test_default_burn(work):
               redirect_stderr(StringIO()) as prompt):
             accepted = confirm_write(summary)
         output = prompt.getvalue()
-        assert "Selected" in output and summary["selected_names"][0] in output
+        assert ("Append to CD-R" if drive.writes else "First write to CD-R") in output
+        assert summary["selected_names"][0] in output and "Test Optical Drive" not in output and "(disk4)" not in output
         assert "[y/N]" in output and all(label not in output for label in ("Start LBA", "Image", "SHA-256", "Plan"))
         return accepted
 

@@ -269,8 +269,14 @@ def check_review_and_results():
             assert confirm_write(summary)
         preview = review.getvalue()
         assert "\033[1;33m!\033[0m" in preview and "\033[1;36m•\033[0m" in preview
-        assert "Experimental DVD-R support" in preview and "Session 3 → 4" in preview and "会议记录.pdf" in preview
-        assert "2.0 MiB needed / 64.0 MiB free" in preview and preview.count("Write to disc? [y/N]") == 1
+        assert "Append to DVD-R" in preview and "Experimental DVD-R support" in preview and "Session 3 → 4" in preview
+        assert "会议记录.pdf" in preview and "(disk4)" not in preview and "Selected" not in preview
+        assert "2.0 MiB needed" in preview and "64.0 MiB writable" in preview and preview.count("Write to disc? [y/N]") == 1
+        assert preview.index("会议记录.pdf") < preview.index("2.0 MiB needed") < preview.index("Session 3 → 4")
+        notice = Console()
+        with Terminal(notice).temporary_notice("Preparing files"):
+            assert "Preparing files" in notice.getvalue()
+        assert notice.getvalue().endswith("\r\033[K") and "\n" not in notice.getvalue()
         with redirect_stdout(Console()) as success:
             emit({"status": "verified", "session": 4, "files": 9, "free_blocks": 31744, "elapsed_seconds": 102}, False)
         with redirect_stdout(Console()) as error:

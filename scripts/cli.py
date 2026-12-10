@@ -237,28 +237,27 @@ def emit(result, json_output, *, compact=False):
 def emit_dedicated_summary(summary, stream, *, details=False):
     ui = Terminal(stream)
     arrow = ui.symbol("→", "->")
-    title = "Review append" if summary["source_session"] else "Review first write"
+    appending = bool(summary["source_session"])
+    medium = summary["medium"]
+    title = "Review append" if appending else "Review first write"
     session = (f"{summary['source_session']} {arrow} {summary['target_session']}"
                if summary["source_session"] else str(summary["target_session"]))
     retained = summary.get("retained_files")
     files = f"{summary['new_files']} added"
-    if retained is not None and summary["source_session"]:
-        files = f"{retained} kept · {files}"
-    drive = f"{summary['drive']} ({summary['device']})"
-    space = (f"{byte_size(summary['budget_blocks'] * BLOCK)} needed / "
-             f"{byte_size(summary['free_blocks'] * BLOCK)} free")
+    if retained is not None and appending:
+        files = f"{retained} kept, {files}"
+    needed = f"{byte_size(summary['budget_blocks'] * BLOCK)} needed"
+    free = byte_size(summary["free_blocks"] * BLOCK)
     if details:
         ui.heading(title)
-        ui.rows(("Drive", drive), ("Target", f"{summary['medium']} · {summary['disc']}"),
-                ("Session", session), ("Files", files), ("Space", space))
+        ui.rows(("Drive", f"{summary['drive']} ({summary['device']})"), ("Target", f"{medium} · {summary['disc']}"),
+                ("Session", session), ("Files", files), ("Space", f"{needed} / {free} free"))
     else:
-        ui.section(title)
-        ui.details(summary["medium"], f"Session {session}", drive)
-        if "(experimental)" in summary["disc"]:
-            ui.status("Experimental DVD-R support", "warning")
+        ui.section(f"Append to {medium}" if appending else f"First write to {medium}")
     selected = summary.get("selected_names", [])
     if selected:
-        ui.section("Selected")
+        if details:
+            ui.section("Selected")
         for name in selected[:6]:
             ui.selected_name(name)
         if len(selected) > 6:
@@ -268,10 +267,12 @@ def emit_dedicated_summary(summary, stream, *, details=False):
         ui.rows(("Start LBA", summary["target_lba"]),
                 ("Image", f"{summary['image_blocks']:,} blocks · volume {summary['volume_label']}"),
                 ("SHA-256", summary["image_sha256"]), ("Plan", summary["plan_path"]))
+        ui.details("Disc stays open")
     else:
-        ui.line()
-        ui.rows(("Files", files), ("Space", space))
-    ui.details("Disc stays open for appending")
+        ui.details(needed, f"{free} writable", emphasize_first=True)
+        ui.details(f"Session {session}", files, "Disc stays open")
+        if "(experimental)" in summary["disc"]:
+            ui.status("Experimental DVD-R support", "warning")
 
 
 def require_confirmation_terminal():
@@ -293,8 +294,7 @@ def run_burn(paths):
     from physical import burn_selected
 
     require_confirmation_terminal()
-    print("Checking the disc and preparing your files…", file=sys.stderr, flush=True)
-    return burn_selected(paths, confirm_write)
+    return burn_selected(paths, confirm_write, preparing=Terminal(sys.stderr).temporary_notice("Preparing files"))
 
 
 def browse_disc(json_output):

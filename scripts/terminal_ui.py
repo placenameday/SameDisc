@@ -1,6 +1,7 @@
 """Small, dependency-free presentation helpers for the terminal."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 import os
 import shutil
 from unicodedata import category, east_asian_width
@@ -120,8 +121,26 @@ class Terminal:
         if row:
             self.line(indent + row)
 
-    def details(self, *parts):
-        self._inline([(label, self.style(label, "muted")) for label in map(text_value, parts)])
+    def details(self, *parts, emphasize_first=False):
+        self._inline([(label, self.style(label, "strong" if emphasize_first and index == 0 else "muted"))
+                      for index, label in enumerate(map(text_value, parts))])
+
+    @contextmanager
+    def temporary_notice(self, message):
+        if not self.live:
+            self.line(f"   {message}", flush=True)
+            yield
+            return
+        marker = self.style(self.symbol("…", "."), "title")
+        label = self.style(message[:max(0, self.width - 7)], "muted")
+        print(f"   {marker}  {label}", file=self.stream, end="", flush=True)
+        try:
+            yield
+        finally:
+            try:
+                print("\r\033[K", file=self.stream, end="", flush=True)
+            except (OSError, ValueError):
+                pass
 
     def status(self, message, tone="good", *, details=()):
         marks = {"good": ("✓", "+"), "warning": ("!", "!"), "bad": ("×", "x")}

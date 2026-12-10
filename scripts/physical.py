@@ -210,8 +210,9 @@ def prepare_selected(paths):
     return prepare_plan(paths, snapshot=snapshot, fixture=False)
 
 
-def burn_selected(paths, confirm):
-    prepared = prepare_selected(paths)
+def burn_selected(paths, confirm, *, preparing=None):
+    with preparing if preparing is not None else nullcontext():
+        prepared = prepare_selected(paths)
     path = Path(prepared["plan_path"])
     with ProgressLine(sys.stderr) as progress:
         try:
