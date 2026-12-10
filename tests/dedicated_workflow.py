@@ -598,7 +598,7 @@ def test_failed_media(work):
         expect_reason("INSUFFICIENT_SPACE", lambda: physical.prepare_first_plan([str(oversized)]))
         expect_reason("INSUFFICIENT_SPACE", lambda: physical.prepare_plan([str(oversized)]))
 
-    plan = {"plan_id": "test", "disc": {}, "kind": physical.PLAN_KIND}
+    plan = {"plan_id": "test", "disc": {"medium": "CD-R"}, "kind": physical.PLAN_KIND}
     path = work / "plan.json"
     for reason, expected in (("DEVICE_BUSY", "awaiting_readback"), ("READ_ONLY_MEDIA", "verify_failed")):
         with mock.patch("physical.current_disc", side_effect=DiscStatusError(reason, "fixture")):

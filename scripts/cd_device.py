@@ -13,9 +13,11 @@ from xml.parsers.expat import ExpatError
 from iso9660 import BLOCK, RAW_BLOCK, InvalidImage
 
 
-MEDIA_BLOCKS = {"CD-R": RAW_BLOCK, "DVD-R": BLOCK}
+MEDIA_BLOCKS = {"CD-R": RAW_BLOCK, "DVD-R": BLOCK, "DVD+R": BLOCK}
 READ_ONLY_BLOCKS = {"CD-ROM": RAW_BLOCK, "DVD-ROM": BLOCK}
 DVD_R_CAPACITY = 2_298_496
+DVD_CAPACITIES = {"DVD-R": DVD_R_CAPACITY, "DVD+R": 2_295_104}
+DVD_PLUS_LABELS = {"DVD+R", "DVD+RW"}
 
 
 class DiscStatusError(InvalidImage):
@@ -40,6 +42,7 @@ class Track:
 
 def commands(*args):
     allowed = args in (("/usr/bin/drutil", "status", "-xml"),
+                       ("/usr/bin/drutil", "getconfig", "current"),
                        ("/usr/sbin/diskutil", "list", "-plist", "external", "physical"),
                        ("/usr/sbin/ioreg", "-a", "-r", "-c", "IOCDMedia", "-d", "1"),
                        ("/usr/sbin/ioreg", "-a", "-r", "-c", "IODVDMedia", "-d", "1"),
@@ -75,9 +78,9 @@ def xml_status():
     return ET.fromstring(xml[xml.index(b"<?xml"):].strip())
 
 
-def current_disc(*, cd_only=False, allow_read_only=False):
+def current_disc(*, cd_only=False, allow_read_only=False, allow_dvd_plus=False):
     try:
-        return _current_disc(cd_only=cd_only, allow_read_only=allow_read_only)
+        return _current_disc(cd_only=cd_only, allow_read_only=allow_read_only, allow_dvd_plus=allow_dvd_plus)
     except DiscStatusError:
         raise
     except (AttributeError, KeyError, TypeError, ValueError, ET.ParseError, ExpatError,
@@ -90,7 +93,7 @@ def current_cd():
     return current_disc(cd_only=True)
 
 
-def _selected_media(*, cd_only=False, allow_read_only=False):
+def _selected_media(*, cd_only=False, allow_read_only=False, allow_dvd_plus=False):
     status = xml_status().findall("statusfordevice")
     if not status:
         raise DiscStatusError("NO_DRIVE", "No optical drive found.")
@@ -114,15 +117,29 @@ def _selected_media(*, cd_only=False, allow_read_only=False):
         raise DiscStatusError("BAD_DEVICE_RESPONSE", "The optical drive did not report the media type.")
     if cd_only and media_type != "CD-R":
         raise DiscStatusError("UNSUPPORTED_MEDIA", "This diagnostic requires a CD-R.")
+    if media_type in DVD_PLUS_LABELS:
+        if not allow_dvd_plus:
+            raise DiscStatusError("UNSUPPORTED_MEDIA", "DVD+ media requires a separate compatibility check.",
+                                  medium=media_type, drive=model)
+        # The XML status label can say DVD+RW even when the current MMC profile is DVD+R.
+        config = commands("/usr/bin/drutil", "getconfig", "current")
+        profile = re.search(rb"(?m)^[ \t]*Current Profile:[ \t]+(26|27)[ \t]*$", config)
+        if profile is None:
+            raise DiscStatusError("UNRECOGNIZED_DISC", "The drive did not confirm the current DVD+ profile.",
+                                  medium=media_type, drive=model)
+        if profile[1] == b"26":
+            raise DiscStatusError("UNSUPPORTED_MEDIA", "DVD+RW is rewritable. Insert a single-layer DVD-R for normal use.",
+                                  medium="DVD+RW", drive=model)
+        media_type = "DVD+R"
     if media_type not in MEDIA_BLOCKS and media_type not in READ_ONLY_BLOCKS:
         raise DiscStatusError("UNSUPPORTED_MEDIA", "Use CD-R or single-layer DVD-R media.",
                               medium=media_type, drive=model)
     return drive, state, media, media_type
 
 
-def _check_dvd_capacity(next_lba, free_blocks):
-    if (next_lba or 0) + (free_blocks or 0) > DVD_R_CAPACITY:
-        raise DiscStatusError("UNSUPPORTED_MEDIA", "The reported capacity exceeds single-layer DVD-R.")
+def _check_dvd_capacity(medium, next_lba, free_blocks):
+    if (next_lba or 0) + (free_blocks or 0) > DVD_CAPACITIES[medium]:
+        raise DiscStatusError("UNSUPPORTED_MEDIA", f"The reported capacity exceeds single-layer {medium}.")
 
 
 def write_blocker(status, tracks):
@@ -160,8 +177,8 @@ def _whole_media_node(medium, *, blank):
     device, entry_id, size = node.get("BSD Name"), node.get("IORegistryEntryID"), node.get("Size")
     if (not isinstance(device, str) or not re.fullmatch(r"disk[0-9]+", device)
             or type(entry_id) is not int or entry_id <= 0 or type(size) is not int or size < 0
-            or (medium == "CD-R" and blank and size != 0) or (not blank and size == 0)
-            or (medium == "DVD-R" and (size % BLOCK or size > DVD_R_CAPACITY * BLOCK))
+            or (medium in ("CD-R", "DVD+R") and blank and size != 0) or (not blank and size == 0)
+            or (medium in DVD_CAPACITIES and (size % BLOCK or size > DVD_CAPACITIES[medium] * BLOCK))
             or node.get("Preferred Block Size") != block_bytes):
         raise DiscStatusError("UNRECOGNIZED_DISC", "macOS reported an unexpected whole optical device.")
     info = disk_info(device)
@@ -176,13 +193,13 @@ def _whole_media_node(medium, *, blank):
     return device, insertion
 
 
-def blank_disc():
+def blank_disc(*, allow_dvd_plus=False):
     """Bind a blank USB disc to its macOS insertion, even before it has a disc ID."""
     try:
-        drive, state, media, medium = _selected_media()
+        drive, state, media, medium = _selected_media(allow_dvd_plus=allow_dvd_plus)
         fields = _drive_fields(drive)
         tracks = media.findall("trackInfoList/trackinfo")
-        blank = media.find("blank") is not None or (medium == "DVD-R" and state.find("mediaIsBlank") is not None)
+        blank = media.find("blank") is not None or (medium in DVD_CAPACITIES and state.find("mediaIsBlank") is not None)
         if (not blank or media.find("appendable") is None or len(tracks) != 1
                 or fields["bus"] != "USB" or not fields["model"]):
             raise DiscStatusError("NOT_BLANK_CD", "Insert a blank, writable test disc in the USB optical drive.")
@@ -198,8 +215,8 @@ def blank_disc():
                 or track.find("nextWritableAddress").get("blockAddress") != "0"
                 or int(track.find("freeSpace").get("blockCount")) != capacity):
             raise DiscStatusError("NOT_BLANK_CD", "The blank disc has no verified first-session address or capacity.")
-        if medium == "DVD-R":
-            _check_dvd_capacity(0, capacity)
+        if medium in DVD_CAPACITIES:
+            _check_dvd_capacity(medium, 0, capacity)
         device, insertion = _whole_media_node(medium, blank=True)
         return {"drive": fields, "device": device, "medium": medium, "session": 0, "next_lba": 0,
                 "free_blocks": capacity, "insertion_sha256": insertion}
@@ -210,8 +227,9 @@ def blank_disc():
         raise DiscStatusError("BAD_DEVICE_RESPONSE", "The optical device returned invalid blank media status.") from error
 
 
-def _current_disc(*, cd_only, allow_read_only):
-    drive, state, media, medium = _selected_media(cd_only=cd_only, allow_read_only=allow_read_only)
+def _current_disc(*, cd_only, allow_read_only, allow_dvd_plus):
+    drive, state, media, medium = _selected_media(cd_only=cd_only, allow_read_only=allow_read_only,
+                                                allow_dvd_plus=allow_dvd_plus)
     block_bytes = (MEDIA_BLOCKS | READ_ONLY_BLOCKS)[medium]
     if media.find("blank") is not None or state.find("mediaIsBlank") is not None:
         raise DiscStatusError("BLANK_DISC", f"The inserted {medium} has no recorded session.", medium=medium)
@@ -225,7 +243,7 @@ def _current_disc(*, cd_only, allow_read_only):
     tracks = []
     for track in media.findall("trackInfoList/trackinfo"):
         nwa = track.find("nextWritableAddress")
-        # The DVD-R RZone field at the CD Data Mode position is reserved.
+        # DVD data tracks expose 2048-byte sectors directly.
         mode = 1 if block_bytes == BLOCK else int(track.find("dataMode").get("value"))
         tracks.append(Track(
             int(track.find("trackNumber").get("value")), int(track.find("sessionNumber").get("value")),
@@ -251,11 +269,11 @@ def _current_disc(*, cd_only, allow_read_only):
     addresses = [] if medium in READ_ONLY_BLOCKS else [
         track.next_lba for track in tracks if track.blank and track.next_lba is not None
     ]
-    if medium == "DVD-R":
-        _check_dvd_capacity(max(addresses, default=None), free_blocks)
-        if any(track.start < 0 or track.blocks < 0 or track.start + track.blocks > DVD_R_CAPACITY
+    if medium in DVD_CAPACITIES:
+        _check_dvd_capacity(medium, max(addresses, default=None), free_blocks)
+        if any(track.start < 0 or track.blocks < 0 or track.start + track.blocks > DVD_CAPACITIES[medium]
                for track in tracks):
-            raise DiscStatusError("BAD_DEVICE_RESPONSE", "The reported DVD-R track geometry is out of range.")
+            raise DiscStatusError("BAD_DEVICE_RESPONSE", f"The reported {medium} track geometry is out of range.")
     summary = {
         "whole_disk": device,
         "reported_block_bytes": block_bytes,

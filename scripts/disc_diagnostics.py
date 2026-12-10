@@ -36,16 +36,21 @@ def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
 
 
 def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allow_read_only=False):
+    def observe():
+        return current_disc(allow_read_only=allow_read_only, allow_dvd_plus=True)
+
     try:
-        snapshot = current_disc(allow_read_only=allow_read_only)
+        snapshot = observe()
     except DiscStatusError as error:
         if not accept_blank or error.reason != "BLANK_DISC":
             raise
-        disc = blank_disc()
+        disc = blank_disc(allow_dvd_plus=True) if error.medium == "DVD+R" else blank_disc()
         if error.medium and disc["medium"] != error.medium:
             raise DiscStatusError("DISC_CHANGED", "The medium changed during inspection.")
+        test_only = disc["medium"] == "DVD+R"
         return {"status": "inspected", "drive": disc["drive"]["model"], "medium": disc["medium"],
-                "recorded_sessions": 0, "recorded_blocks": 0, "files": 0, "blank": True, "appendable": True,
+                "recorded_sessions": 0, "recorded_blocks": 0, "files": 0, "blank": True, "appendable": not test_only,
+                "reason": "DVD_PLUS_R_TEST_ONLY" if test_only else None,
                 "free_blocks": disc["free_blocks"], "next_writable_lba": 0}
     media, tracks, _ = snapshot
     recorded = sorted({track.session: track for track in tracks if not track.blank}.values(),
@@ -64,14 +69,14 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
             fd = handle.fileno()
             if not stat.S_ISCHR(os.fstat(fd).st_mode):
                 raise DiscStatusError("DEVICE_UNAVAILABLE", "Expected a raw optical device.")
-            if current_disc(allow_read_only=allow_read_only) != snapshot:
+            if observe() != snapshot:
                 raise DiscStatusError("DISC_CHANGED", "The disc changed before inspection.")
             probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"],
                                                                   include_paths=include_paths and source == recorded[-1])}
                       for source in selected]
     except OSError:
         raise DiscStatusError("DISC_READ_FAILED", "The drive could not open the disc for reading.") from None
-    if current_disc(allow_read_only=allow_read_only) != snapshot:
+    if observe() != snapshot:
         raise DiscStatusError("DISC_CHANGED", "The disc changed during inspection.")
 
     report.update(probes[-1])
@@ -87,6 +92,8 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
             report.update(reason=error.reason, message=str(error))
         except InvalidImage:
             report.update(reason="UNSUPPORTED_FORMAT", message="The optical disc cannot be safely appended.")
+    if report["reason"] is None and media["medium"] == "DVD+R":
+        report.update(reason="DVD_PLUS_R_TEST_ONLY", message="DVD+R append is pending physical validation.")
     report["appendable"] = report["reason"] is None
     if history:
         report["history"] = probes

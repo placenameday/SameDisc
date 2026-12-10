@@ -36,6 +36,9 @@ class FileDVD:
         self.addresses = [0, 450_048, 516_096, 582_144]
         self.insertion = 703_251_047
         self.medium = "DVD-R"
+        self.status_label = None
+        self.diskutil_label = None
+        self.profile = 27
         self.block_size = BLOCK
         self.closed = self.damaged = self.short_read = False
         self.free_override = None
@@ -49,7 +52,8 @@ class FileDVD:
     def free_blocks(self):
         if self.free_override is not None:
             return self.free_override
-        return cd_device.DVD_R_CAPACITY - self.addresses[len(self.ranges)]
+        capacity = cd_device.DVD_CAPACITIES.get(self.medium, cd_device.DVD_R_CAPACITY)
+        return capacity - self.addresses[len(self.ranges)]
 
     def status(self):
         tracks = []
@@ -68,7 +72,7 @@ class FileDVD:
         state = "" if self.closed else f'<appendable/><freeSpace blockCount="{self.free_blocks}"/>'
         if not self.ranges:
             state += "<blank/>"
-        return device_xml(f'{PRESENT}<mediaInfo><mediaType value="{self.medium}"/>{state}'
+        return device_xml(f'{PRESENT}<mediaInfo><mediaType value="{self.status_label or self.medium}"/>{state}'
                           f'<trackInfoList>{"".join(tracks)}</trackInfoList></mediaInfo>').replace(
                               b"</device>", b'<interconnect name="USB"/></device>')
 
@@ -85,11 +89,15 @@ class FileDVD:
             return self.real_run(args, **kwargs)
         if args == DRUTIL:
             data = self.status()
+        elif args == ("/usr/bin/drutil", "getconfig", "current"):
+            data = f"\nCurrent Profile: {self.profile}\n".encode("ascii")
         elif args == IOREG:
-            data = plistlib.dumps([{"Whole": True, "BSD Name": "disk4", "Size": cd_device.DVD_R_CAPACITY * BLOCK,
+            capacity = cd_device.DVD_CAPACITIES.get(self.medium, cd_device.DVD_R_CAPACITY)
+            size = 0 if self.medium == "DVD+R" and not self.ranges else capacity * BLOCK
+            data = plistlib.dumps([{"Whole": True, "BSD Name": "disk4", "Size": size,
                                     "Preferred Block Size": BLOCK, "IORegistryEntryID": self.insertion}])
         elif args == INFO:
-            data = plistlib.dumps({"WholeDisk": True, "Internal": False, "OpticalMediaType": self.medium,
+            data = plistlib.dumps({"WholeDisk": True, "Internal": False, "OpticalMediaType": self.diskutil_label or self.medium,
                                    "DeviceBlockSize": self.block_size, "VolumeName": LABEL})
         elif args == BOOT:
             data = b"12345678-1234-1234-1234-123456789abc\n"
@@ -301,9 +309,59 @@ def check_workflow(work):
         print(f"Simulated session {index}, start LBA {start}, {end - start} image blocks, SHA-256 {digest}")
 
 
+def check_plus_first_write(work):
+    drive = FileDVD(work)
+    drive.medium = "DVD+R"
+    drive.status_label = "DVD+RW"
+    approve = mock.Mock(return_value=True)
+    payload = work / "selected.txt"
+    payload.write_text("synthetic data", encoding="utf-8")
+    with (mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("os.open", side_effect=drive.open),
+          mock.patch("stat.S_ISCHR", return_value=True),
+          mock.patch("subprocess.run", side_effect=drive.run),
+          mock.patch("subprocess.Popen", side_effect=drive.popen),
+          mock.patch("subprocess.check_output", return_value=b"1 vendor Test Optical RR02 USB Unsupported\n"),
+          mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
+          mock.patch("cli.confirm_write", approve)):
+        report = run_cli(reason="DVD_PLUS_R_TEST_ONLY")
+        assert report["medium"] == "DVD+R" and report["blank"] and not report["appendable"]
+        assert report["free_blocks"] == 2_295_104 and report["next_writable_lba"] == 0
+        run_cli(payload, status_code=1, reason="UNSUPPORTED_MEDIA")
+        drive.profile = 26
+        report = run_cli("plan", "--blank-test-disc", status_code=1, reason="UNSUPPORTED_MEDIA")
+        assert report["medium"] == "DVD+RW"
+        drive.profile = 43
+        run_cli("plan", "--blank-test-disc", status_code=1, reason="UNRECOGNIZED_DISC")
+        drive.profile = 27
+        drive.diskutil_label = "DVD+RW"
+        run_cli("plan", "--blank-test-disc", status_code=1, reason="UNRECOGNIZED_DISC")
+        drive.diskutil_label = None
+        plan = run_cli("plan", "--blank-test-disc")
+        assert plan["medium"] == "DVD+R" and plan["target_lba"] == 0 and plan["keep_open"]
+        assert not drive.raw_reads and not drive.write_hashes
+        approve.assert_not_called()
+
+        path = Path(plan["plan_path"])
+        result = run_cli("append", "--plan", path)
+        approve.assert_called_once()
+        assert result["status"] == "verified" and result["files"] == 4 and result["session"] == 1
+        assert result["image_sha256"] == plan["image_sha256"] == drive.write_hashes[0]
+        files, dirs = read_image(drive.disc, 0, drive.ranges)
+        verify(files, dirs, SESSIONS[0], {}, drive.ranges[-1])
+        inspected = run_cli("inspect", reason="DVD_PLUS_R_TEST_ONLY")
+        assert not inspected["appendable"] and inspected["next_writable_lba"] == drive.addresses[1]
+        run_cli(payload, status_code=1, reason="UNSUPPORTED_MEDIA")
+        assert len(drive.write_hashes) == 1
+    print("PASS DVD+R profile overrides the incorrect XML label, rejects mismatches and verifies one fixture first write")
+
+
 if __name__ == "__main__":
     from dedicated_workflow import run_inline
 
     with (TemporaryDirectory(prefix="samedisc-dvd-r-") as directory,
           mock.patch("write_worker.run_confirmed", side_effect=run_inline)):
         check_workflow(Path(directory))
+    with (TemporaryDirectory(prefix="samedisc-dvd-plus-r-") as directory,
+          mock.patch("write_worker.run_confirmed", side_effect=run_inline)):
+        check_plus_first_write(Path(directory))

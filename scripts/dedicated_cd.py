@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 import re
 import stat
 
-from cd_device import MEDIA_BLOCKS, DiscStatusError, current_disc, read_sector, write_blocker
+from cd_device import DVD_CAPACITIES, MEDIA_BLOCKS, DiscStatusError, current_disc, read_sector, write_blocker
 from check_cd01 import SESSIONS, initial_track
 from iso9660 import CD_DATA_PAYLOAD, InvalidImage, UnsupportedFilesystem, data_sector_reader, hash_entry
 from joliet_names import JolietNameError
@@ -50,22 +50,23 @@ def binding(snapshot):
               "device": device, "drive": drive.copy(), "medium": medium, "free_blocks": status["free_blocks"],
               "next_lba": next_lba, "tracks": [asdict(track) for track in tracks],
               "session": max(track.session for track in recorded)}
-    if medium == "DVD-R":
+    if medium in DVD_CAPACITIES:
         numbers = list(range(1, len(tracks) + 1))
         if (tracks[-1] != blanks[0] or blanks[0].start != next_lba or [track.number for track in tracks] != numbers
                 or [track.session for track in tracks] != numbers or recorded[0].start != 0
                 or any(track.mode != 1 or track.next_lba is not None for track in recorded)
                 or any(left.start + left.blocks > right.start for left, right in zip(recorded, recorded[1:]))):
-            raise DiscStatusError("UNSUPPORTED_FORMAT", "DVD-R requires one sequential data track per session, starting at LBA 0.")
+            raise DiscStatusError("UNSUPPORTED_FORMAT", f"{medium} requires one sequential data track per session, starting at LBA 0.")
         insertion = status.get("insertion_sha256")
         if not isinstance(insertion, str) or not re.fullmatch(r"[a-f0-9]{64}", insertion):
-            raise DiscStatusError("DISC_ID_UNAVAILABLE", "The inserted DVD-R could not be bound to a write plan.")
+            raise DiscStatusError("DISC_ID_UNAVAILABLE", f"The inserted {medium} could not be bound to a write plan.")
         result["insertion_sha256"] = insertion
     return result
 
 
 def _require_same_snapshot(snapshot):
-    if current_disc() != snapshot:
+    observed = current_disc(allow_dvd_plus=True) if snapshot[0]["medium"] == "DVD+R" else current_disc()
+    if observed != snapshot:
         raise DiscStatusError("DISC_CHANGED", "The drive or disc changed during verification.")
 
 

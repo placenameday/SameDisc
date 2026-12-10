@@ -48,6 +48,7 @@ HINTS = {
     "DEVICE_UNAVAILABLE": "Check the optical drive's USB connection and run inspect again.",
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
     "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
+    "DVD_PLUS_R_TEST_ONLY": "DVD+R is experimental. A blank test disc can use samedisc plan --blank-test-disc.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
@@ -115,7 +116,7 @@ def inspect_fixture(fixture):
 def emit_disc(result, ui, *, compact=False):
     reason = result.get("reason")
     if result.get("blank"):
-        state = "Ready for first write"
+        state = "Ready for first write" if result["appendable"] else "Blank disc"
     elif result["appendable"]:
         state = "Ready to append"
     else:
@@ -306,7 +307,7 @@ def emit_dedicated_summary(summary, stream, *, details=False):
     else:
         ui.details(needed, f"{free} writable", emphasize_first=True)
         if "(experimental)" in summary["disc"]:
-            ui.status("Experimental DVD-R support", "warning")
+            ui.status(f"Experimental {summary['medium']} support", "warning")
 
 
 def require_confirmation_terminal():

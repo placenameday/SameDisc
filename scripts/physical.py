@@ -19,7 +19,7 @@ from time import monotonic, sleep
 from append_image import (
     build_append_image, build_initial_image, verify_append_image, verify_initial_files, verify_initial_image,
 )
-from cd_device import DiscStatusError, blank_disc, current_disc
+from cd_device import DVD_CAPACITIES, DVD_PLUS_LABELS, DiscStatusError, blank_disc, current_disc
 from cli_plan import (
     SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest,
     plan_digest, private_workspace, read_private_json, write_plan,
@@ -43,7 +43,7 @@ PLAN_KINDS = (*FIRST_KINDS, PLAN_KIND, DATA_PLAN_KIND)
 FIRST_VOLUME_ID = "SAMEDISC_A"
 MEDIA_SETTLING = {"BLANK_DISC", "DEVICE_BUSY", "DEVICE_UNAVAILABLE", "NO_DISC", "NO_DRIVE", "UNRECOGNIZED_DISC"}
 READBACK_GRACE_SECONDS = 20
-# A provisional 128 MiB reserve for DVD-R border overhead, pending physical measurements.
+# A provisional 128 MiB reserve for sequential DVD session overhead.
 DVD_R_SESSION_RESERVE = 65_536
 DVD_R_FIRST_BORDER_MIN_LBA = 0xFF00
 
@@ -64,7 +64,8 @@ def _verify_source(snapshot, *, fixture):
 def _require_same_disc(expected):
     try:
         if expected["session"] == 0:
-            if blank_disc() == expected:
+            observed = blank_disc(allow_dvd_plus=True) if expected["medium"] == "DVD+R" else blank_disc()
+            if observed == expected:
                 return None
             raise CliError("DISC_CHANGED", "The blank disc or drive changed after planning.")
         snapshot = current_disc()
@@ -84,7 +85,7 @@ def _inputs(files):
 def _with_session_overhead(blocks, source, next_lba, medium="CD-R"):
     previous_blocks = source.blocks if source is not None else 0
     previous_end = source.start + source.blocks if source is not None else 0
-    if medium == "DVD-R":
+    if medium in DVD_CAPACITIES:
         # Account for 16-sector ECC padding and at least the last measured session gap.
         padded = (blocks + 15) // 16 * 16
         if source is None:
@@ -114,7 +115,7 @@ def _summary(plan_path, plan):
     labels = {FIRST_PLAN_KIND: "Blank test disc for SameDisc session A", PLAN_KIND: "SameDisc session A test fixture",
               FIRST_DATA_PLAN_KIND: "Blank data disc", DATA_PLAN_KIND: "Open data disc"}
     label = labels[kind]
-    if disc["medium"] == "DVD-R":
+    if disc["medium"] in DVD_CAPACITIES:
         label += " (experimental)"
     return {"status": "ready", "plan_path": str(plan_path), "plan_id": plan["plan_id"],
             "drive": disc["drive"]["model"], "device": disc["device"], "medium": disc["medium"],
@@ -175,7 +176,14 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
 
 
 def prepare_first_plan(paths=None):
-    disc = blank_disc()
+    try:
+        disc = blank_disc()
+    except DiscStatusError as error:
+        if paths is not None or error.reason != "UNSUPPORTED_MEDIA" or error.medium not in DVD_PLUS_LABELS:
+            raise
+        disc = blank_disc(allow_dvd_plus=True)
+        if disc["medium"] != "DVD+R":
+            raise DiscStatusError("DISC_CHANGED", "The medium changed while checking the DVD+ profile.")
     medium = disc["medium"]
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
     files, directories = ({}, []) if paths is None else _disc_inputs(inputs, {}, disc)
@@ -252,7 +260,8 @@ def _load_ready(path):
     disc = plan["disc"]
     medium = disc.get("medium")
     dvd_r = medium == "DVD-R"
-    if (medium not in ("CD-R", "DVD-R") or type(disc.get("session")) is not int
+    if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] != FIRST_PLAN_KIND)
+            or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
             or not isinstance(disc.get("drive"), dict) or not isinstance(disc["drive"].get("model"), str)
             or type(disc.get("free_blocks")) is not int or disc["free_blocks"] <= 0
@@ -575,7 +584,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
             last_percent = percent
 
     try:
-        snapshot = current_disc()
+        snapshot = current_disc(allow_dvd_plus=True) if expected["medium"] == "DVD+R" else current_disc()
     except DiscStatusError as error:
         status = ("write_unknown" if not write_reported else
                   "awaiting_readback" if error.reason in MEDIA_SETTLING else "verify_failed")
