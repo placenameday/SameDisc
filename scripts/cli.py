@@ -309,23 +309,36 @@ def run_burn(paths):
     return burn_selected(paths, confirm_write, preparing=Terminal(sys.stderr).temporary_notice("Preparing files"))
 
 
+def burn_interactively(paths=None):
+    ui = Terminal(sys.stderr)
+    while True:
+        if paths is None:
+            ui.line()
+            ui.details("Drag files or folders", "Press Return to review")
+            print(f"   {ui.style(ui.symbol('›', '>'), 'title')} ", file=sys.stderr, end="", flush=True)
+            try:
+                paths = shlex.split(sys.stdin.readline())
+            except ValueError as error:
+                raise CliError("USAGE", "The paths have an unmatched quote or escape. Drag the files again to select them.") from error
+            if not paths:
+                return None
+            paths = [os.path.expanduser(path) for path in paths]
+        try:
+            return run_burn(paths)
+        except CliError as error:
+            if error.reason != "INSUFFICIENT_SPACE":
+                raise
+            emit({"status": "rejected", "reason": error.reason, "message": str(error), **error.details}, False)
+            paths = None
+
+
 def browse_disc(json_output):
     interactive = not json_output and sys.stdin.isatty() and sys.stdout.isatty()
     report = inspect_disc(accept_blank=True, include_paths=interactive, allow_read_only=True)
     emit(report, json_output, compact=interactive)
     if not interactive or not report["appendable"]:
         return None
-    ui = Terminal(sys.stderr)
-    ui.line()
-    ui.details("Drag files or folders", "Press Return to review")
-    print(f"   {ui.style(ui.symbol('›', '>'), 'title')} ", file=sys.stderr, end="", flush=True)
-    try:
-        paths = shlex.split(sys.stdin.readline())
-    except ValueError as error:
-        raise CliError("USAGE", "The paths have an unmatched quote or escape. Drag the files again to select them.") from error
-    if not paths:
-        return None
-    return run_burn([os.path.expanduser(path) for path in paths])
+    return burn_interactively()
 
 
 def main(argv=None):
@@ -337,8 +350,6 @@ def main(argv=None):
     try:
         if dashboard:
             result = browse_disc(json_output)
-            if result is None:
-                return 0
         else:
             args = arguments().parse_args(argv)
             result = execute_command(args)
@@ -365,12 +376,16 @@ def main(argv=None):
                 details["drive"] = error.drive
         emit({"status": "rejected", "reason": reason, "message": message, **details}, json_output)
         return 2 if reason == "USAGE" else 1
+    if result is None:
+        return 0
     emit(result, json_output)
     return 1 if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown", "not_written", "write_in_progress") else 0
 
 
 def execute_command(args):
     if args.command == "burn":
+        if not args.json and sys.stdin.isatty() and sys.stdout.isatty():
+            return burn_interactively(args.paths)
         return run_burn(args.paths)
     if args.command == "inspect":
         return inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)

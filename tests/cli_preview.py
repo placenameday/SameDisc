@@ -289,7 +289,7 @@ def check_review_and_results():
 
         required, free = 332800, 309248
         with mock.patch("cli.run_burn", side_effect=lambda _: ensure_space(required, free)):
-            with redirect_stderr(Console()) as rejected:
+            with redirect_stdout(StringIO()), redirect_stderr(Console()) as rejected:
                 assert cli_main(["会议记录.pdf"]) == 1
             blank, status, amounts, hint = rejected.getvalue().splitlines()
             assert blank == "" and "\033[1;31m×\033[0m" in status and "Not enough disc space" in status
@@ -308,6 +308,7 @@ def check_review_and_results():
         assert "✓ Verified" in plain and "62.0 MiB writable" in plain and "\033[" not in plain
         assert all(len(line) < 32 for line in plain.splitlines())
         with (mock.patch("cli.run_burn", side_effect=lambda _: ensure_space(309249, 309248)),
+              redirect_stdout(StringIO()),
               redirect_stderr(Console()) as rejected):
             assert cli_main(["会议记录.pdf"]) == 1
         assert rejected.getvalue().splitlines() == [
@@ -315,6 +316,48 @@ def check_review_and_results():
             "   Use less data or a new disc.",
         ]
     print("PASS review, success and failure use semantic symbols, color and narrow-terminal wrapping")
+
+
+def check_capacity_retry():
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    disc = {"status": "inspected", "medium": "CD-R", "appendable": True, "free_blocks": 309248}
+    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024,
+               "free_blocks": disc["free_blocks"], "selected_names": ["会议 记录.pdf", "照片"]}
+
+    def prepare(paths):
+        if paths == ["large.iso"]:
+            ensure_space(332800, disc["free_blocks"])
+        return summary
+
+    def decline(_path, confirm, **_options):
+        assert not confirm(summary)
+        return {"status": "cancelled"}
+
+    for args, initial_input in (([], "large.iso\n"), (["large.iso"], "")):
+        for selection in ("会议\\ 记录.pdf 照片\nn\n", "\n", ""):
+            with (mock.patch("cli.inspect_disc", return_value=disc) as inspect,
+                  mock.patch("physical.prepare_selected", side_effect=prepare) as selected,
+                  mock.patch("physical.append_once", side_effect=decline) as append,
+                  mock.patch("physical._discard_unstarted", return_value=False),
+                  mock.patch("cli.sys.stdin", Console(initial_input + selection)),
+                  mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80", "NO_COLOR": "1"}),
+                  redirect_stdout(Console()), redirect_stderr(Console()) as terminal):
+                assert cli_main(args) == 0
+            output = terminal.getvalue()
+            assert inspect.call_count == int(not args)
+            assert output.count("Drag files or folders") == (1 if args else 2)
+            assert output.index("Not enough disc space") < output.rindex("Drag files or folders")
+            assert selected.call_args_list[0] == mock.call(["large.iso"])
+            if selection.strip():
+                assert selected.call_args_list[1:] == [mock.call(["会议 记录.pdf", "照片"])]
+                assert append.call_count == 1 and output.count("Write to disc? [y/N]") == 1
+            else:
+                assert selected.call_count == 1 and "Write to disc?" not in output
+                append.assert_not_called()
+    print("PASS both terminal entry points return to file selection after insufficient space")
 
 
 if __name__ == "__main__":
@@ -328,3 +371,4 @@ if __name__ == "__main__":
     check_terminal_output()
     check_disc_display()
     check_review_and_results()
+    check_capacity_retry()
