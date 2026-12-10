@@ -15,10 +15,15 @@ def text_value(value):
     return value if value.isprintable() else repr(value)
 
 
+def _cell_width(char):
+    if category(char) in ("Mn", "Me"):
+        return 0
+    return 2 if east_asian_width(char) in ("F", "W") else 1
+
+
 def _shorten_disc_name(name, limit, ellipsis):
     label = text_value(name)
-    widths = [0 if category(char) in ("Mn", "Me") else 2 if east_asian_width(char) in ("F", "W") else 1
-              for char in label]
+    widths = [_cell_width(char) for char in label]
     if sum(widths) <= limit:
         return label
 
@@ -83,11 +88,11 @@ class Terminal:
     def line(self, text="", *, flush=False):
         print(text, file=self.stream, flush=flush)
 
-    def heading(self, title):
+    def heading(self, title=None):
         self.line()
         brand = self.style(f"{self.symbol('◉', '*')}  SameDisc", "title")
-        self.line(f" {brand}  /  {self.style(title, 'strong')}")
-        self.line(" " + self.style(self.symbol("─", "-") * max(12, min(56, self.width - 2)), "muted"))
+        suffix = f"  /  {self.style(title, 'strong')}" if title else ""
+        self.line(f" {brand}{suffix}")
 
     def section(self, title):
         self.line()
@@ -98,10 +103,37 @@ class Terminal:
         for label, value in rows:
             self.line(f"   {self.style(label.ljust(width), 'muted')}  {text_value(value)}")
 
-    def status(self, message, tone="good"):
+    def _inline(self, fields):
+        indent = "   "
+        separator = self.symbol(" · ", " / ")
+        row, columns = "", len(indent)
+        for plain, styled in fields:
+            width = sum(map(_cell_width, plain))
+            if row and columns + len(separator) + width >= self.width:
+                self.line(indent + row)
+                row, columns = "", len(indent)
+            if row:
+                row += self.style(separator, "muted")
+                columns += len(separator)
+            row += styled
+            columns += width
+        if row:
+            self.line(indent + row)
+
+    def details(self, *parts):
+        self._inline([(label, self.style(label, "muted")) for label in map(text_value, parts)])
+
+    def status(self, message, tone="good", *, details=()):
         marks = {"good": ("✓", "+"), "warning": ("!", "!"), "bad": ("×", "x")}
         marker = self.symbol(*marks[tone])
-        self.line(" " + self.style(f"{marker}  {text_value(message)}", tone))
+        message = text_value(message)
+        fields = [(f"{marker} {message}", f"{self.style(marker, tone)} {self.style(message, 'strong')}")]
+        fields.extend((label, label) for label in map(text_value, details))
+        self._inline(fields)
+
+    def selected_name(self, name):
+        marker = self.style(self.symbol("•", "-"), "title")
+        self.line(f"   {marker}  {text_value(name)}")
 
     def bar(self, percent, width=18):
         return self._bar(percent * width // 100, width)
@@ -111,9 +143,12 @@ class Terminal:
         rest = self.symbol("─", "-") * (width - filled)
         return f"{self.style(fill, 'title')}{self.style(rest, 'muted')}"
 
-    def disc_space(self, *, used, recorded, free, label_width):
-        prefix = "   " + self.style("Space".ljust(label_width), "muted") + "  "
-        indent = " " * (label_width + 5)
+    def disc_space(self, *, used, recorded, free, label_width=None):
+        prefix = indent = "   "
+        if label_width is not None:
+            label_width = max(len("Space"), label_width)
+            prefix += self.style("Space".ljust(label_width), "muted") + "  "
+            indent += " " * (label_width + 2)
         separator = self.symbol(" · ", " / ")
         occupied = f"{byte_size(used)} used" if used is not None else None
         if occupied is None and recorded is not None:
@@ -144,9 +179,14 @@ class Terminal:
     def directory(self, listing):
         children = defaultdict(list)
         ellipsis = self.symbol("…", ".")
+        widest_row = 28
         for path, is_dir, size in listing:
             parent, _, name = path.rpartition("/")
             children[parent].append((path, name, is_dir, size))
+            if not is_dir:
+                columns = min(DISC_NAME_COLUMNS, sum(map(_cell_width, text_value(name))))
+                widest_row = max(widest_row, 8 + 3 * path.count("/") + columns + len(byte_size(size)))
+        right_column = min(68, self.width - 1, widest_row)
 
         def branch(parent, indent):
             entries = sorted(children[parent], key=lambda entry: (not entry[2], entry[1].casefold(), entry[1]))
@@ -155,9 +195,14 @@ class Terminal:
                 joint = self.symbol("└─", "`-") if last else self.symbol("├─", "|-")
                 size_label = "" if is_dir else byte_size(size)
                 suffix_width = 1 if is_dir else 2 + len(size_label)
-                limit = max(1, min(DISC_NAME_COLUMNS, self.width - 1 - len(indent) - 6 - suffix_width))
+                edge = self.width - 1 if is_dir else right_column
+                limit = max(1, min(DISC_NAME_COLUMNS, edge - len(indent) - 6 - suffix_width))
                 label = _shorten_disc_name(name, limit, ellipsis)
-                suffix = "/" if is_dir else "  " + self.style(size_label, "muted")
+                if is_dir:
+                    suffix = self.style("/", "muted")
+                else:
+                    padding = max(2, right_column - len(indent) - 6 - sum(map(_cell_width, label)) - len(size_label))
+                    suffix = " " * padding + self.style(size_label, "muted")
                 self.line(f"   {indent}{self.style(joint, 'muted')} {label}{suffix}")
                 if is_dir:
                     branch(path, indent + ("   " if last else self.symbol("│  ", "|  ")))

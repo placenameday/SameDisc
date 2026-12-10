@@ -30,12 +30,23 @@
 
 ```text
 $ samedisc ./讲义.pdf ./附录
-CD-R · 可追加 · 还有 510 MiB
-保留 15 个文件，新增 3 个文件
-预计占用 14 MiB（含本次区段开销）
-镜像已核验 · 目标为第 4 区段 · 写入设置为保持开放
-Write to disc? [y/N]
+Checking the disc and preparing your files…
+
+ Review append
+   CD-R · Session 3 → 4 · USB Optical Drive (disk4)
+
+ Selected
+   •  讲义.pdf
+   •  附录
+
+   Files  15 kept · 3 added
+   Space  14.0 MiB needed / 510.0 MiB free
+   Disc stays open for appending
+
+   ›  Write to disc? [y/N]
 ```
+
+日常看盘页先显示盘面状态、盘型与会话数，下一行显示容量。文件大小右对齐。交互终端用青色标识主要操作，绿、黄、红分别标识就绪或校验通过、警告和失败。符号和状态文字在 `NO_COLOR` 模式下仍可阅读。
 
 确认摘要显示所选文件或文件夹、光驱、目标会话和容量。区段起点（NWA）、计划路径和完整镜像 SHA-256 可在显式预览中查看。输入 `y` 或 `yes` 确认。终端直接回车会取消，默认入口会清理尚未尝试写入的任务。确认后用固定宽度的单行显示整体进度、当前阶段和预计剩余时间。整体进度按阶段区间推进，阶段内纳入 `drutil` 报出的写入百分比和实际读回扇区比例。剩余时间按近期传输速度、同类任务的收尾耗时和读回速度估算。样本不足或读数过期时显示占位。读回校验通过时显示 100%。结果摘要显示实际总用时、会话、文件数、校验结果和可追加空间。读回尚未完成时给出复查命令，脚本可通过状态码和 JSON 的 `status` 继续处理。
 

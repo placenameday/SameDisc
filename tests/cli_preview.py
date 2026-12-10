@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the CLI against synthetic Nero and Windows sources."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
@@ -14,7 +15,7 @@ from unicodedata import east_asian_width
 from unittest import mock
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
-from cli import emit_disc
+from cli import confirm_write, emit, emit_disc
 from fixture_disc import read_disc
 from terminal_ui import ProgressLine, Terminal
 
@@ -175,7 +176,7 @@ def check_terminal_output():
         progress.complete()
         progress.finish()
         report = stream.getvalue()
-        assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt  24 B" in report
+        assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt" in report and "24 B" in report
         frames = report.strip("\n").split("\r")[1:]
         assert all(frame.endswith("\033[K") and "\n" not in frame for frame in frames)
         assert len({len(frame) for frame in frames}) == 1
@@ -216,20 +217,27 @@ def check_disc_display():
               "directory_listing": [(folder, True, 0), (f"{folder}/{chinese_name}", False, 24),
                                     (english_name, False, 42), ("short.txt", False, 1)]}
 
-    def render(columns=80, **changes):
+    def render(columns=80, *, compact=False, **changes):
         with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": str(columns), "NO_COLOR": "1"}):
             stream = Console()
-            emit_disc({**report, **changes}, Terminal(stream))
+            emit_disc({**report, **changes}, Terminal(stream), compact=compact)
             return stream.getvalue()
 
     dashboard = render()
-    assert "Space     ━━━━━─────────────  40.0 MiB used · 120.0 MiB writable" in dashboard
-    assert "版本07.pdf  24 B" in dashboard and "v12.docx  42 B" in dashboard and "short.txt  1 B" in dashboard
+    assert "Space  ━━━━━─────────────  40.0 MiB used · 120.0 MiB writable" in dashboard
     assert dashboard.count("…") == 3
     assert all(name not in dashboard for name in (folder, english_name, chinese_name))
     lines = dashboard.splitlines()
     english_row = next(line for line in lines if "v12.docx" in line)
-    assert len(english_row) - len("   ├─ ") - len("  42 B") == 48
+    chinese_row = next(line for line in lines if "版本07.pdf" in line)
+    short_row = next(line for line in lines if "short.txt" in line)
+    assert english_row.endswith("42 B") and chinese_row.endswith("24 B") and short_row.endswith("1 B")
+    assert len(english_row.removeprefix("   ├─ ").removesuffix("42 B").rstrip()) == 48
+    assert len(english_row) == len(short_row) == sum(2 if east_asian_width(char) in ("W", "F") else 1
+                                                    for char in chinese_row)
+    compact = render(compact=True)
+    assert "Ready to append · CD-R · 2 sessions" in compact
+    assert "40.0 MiB used · 120.0 MiB writable" in compact and "Space" not in compact and "Optical drive" not in compact
 
     narrow = render(36)
     rows = [line for line in narrow.splitlines() if any(marker in line for marker in ("─", ".pdf", ".docx"))]
@@ -247,6 +255,39 @@ def check_disc_display():
     print("PASS disc overview limits long names by display width and combines recorded and writable space")
 
 
+def check_review_and_results():
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    summary = {"source_session": 3, "target_session": 4, "selected_names": ["会议记录.pdf"], "new_files": 1,
+               "retained_files": 8, "budget_blocks": 1024, "free_blocks": 32768, "medium": "DVD-R",
+               "disc": "Open data disc (experimental)", "drive": "Test drive", "device": "disk4"}
+    with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80"}):
+        os.environ.pop("NO_COLOR", None)
+        with mock.patch("sys.stdin", Console("yes\n")), redirect_stderr(Console()) as review:
+            assert confirm_write(summary)
+        preview = review.getvalue()
+        assert "\033[1;33m!\033[0m" in preview and "\033[1;36m•\033[0m" in preview
+        assert "Experimental DVD-R support" in preview and "Session 3 → 4" in preview and "会议记录.pdf" in preview
+        assert "2.0 MiB needed / 64.0 MiB free" in preview and preview.count("Write to disc? [y/N]") == 1
+        with redirect_stdout(Console()) as success:
+            emit({"status": "verified", "session": 4, "files": 9, "free_blocks": 31744, "elapsed_seconds": 102}, False)
+        with redirect_stdout(Console()) as error:
+            emit({"status": "verify_failed", "plan_path": "/tmp/samedisc plan.json"}, False)
+        assert "\033[1;32m✓\033[0m" in success.getvalue() and "00:01:42" in success.getvalue()
+        assert len(success.getvalue().splitlines()) == 1
+        assert "\033[1;31m×\033[0m" in error.getvalue() and "Could not verify" in error.getvalue()
+
+    with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "32", "NO_COLOR": "1"}):
+        stream = Console()
+        Terminal(stream).status("Verified", details=("Session 4", "00:01:42", "62.0 MiB writable"))
+        plain = stream.getvalue()
+        assert "✓ Verified" in plain and "62.0 MiB writable" in plain and "\033[" not in plain
+        assert all(len(line) < 32 for line in plain.splitlines())
+    print("PASS review, success and failure use semantic symbols, color and narrow-terminal wrapping")
+
+
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
@@ -257,3 +298,4 @@ if __name__ == "__main__":
         check_bundle(Path(folder))
     check_terminal_output()
     check_disc_display()
+    check_review_and_results()
