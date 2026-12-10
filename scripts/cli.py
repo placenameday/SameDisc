@@ -169,7 +169,7 @@ def emit(result, json_output):
         print(f"New volume label {result['volume_label']}")
         print(f"Plan {result['plan_path']}")
     elif result["status"] == "ready":
-        emit_dedicated_summary(result, sys.stdout)
+        emit_dedicated_summary(result, sys.stdout, details=True)
     elif result["status"] == "cancelled":
         Terminal(sys.stdout).status("Operation cancelled.", "warning")
     elif result["status"] == "not_written":
@@ -189,10 +189,7 @@ def emit(result, json_output):
         ui.status("Readback verified · Disc remains open")
         ui.rows(("Session", f"{result['session']} · {result.get('medium', 'Optical disc')}"),
                 ("Files on disc", result["files"]),
-                ("Free", byte_size(result["free_blocks"] * BLOCK)),
-                ("Next write LBA", result["next_lba"]))
-        ui.line()
-        ui.rows(("SHA-256", result["image_sha256"]))
+                ("Free", byte_size(result["free_blocks"] * BLOCK)))
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
                     "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}
@@ -209,7 +206,7 @@ def emit(result, json_output):
         print(f"SHA-256 {result['image_sha256']}")
 
 
-def emit_dedicated_summary(summary, stream):
+def emit_dedicated_summary(summary, stream, *, details=False):
     ui = Terminal(stream)
     arrow = ui.symbol("→", "->")
     ui.heading("Review append" if summary["source_session"] else "Review first write")
@@ -235,10 +232,11 @@ def emit_dedicated_summary(summary, stream):
             ui.line(f"   {ui.symbol('•', '-')}  {text_value(name)}")
         if len(selected) > 6:
             ui.line("      " + ui.style(f"+ {len(selected) - 6} more selected items", "muted"))
-    ui.section("Write details")
-    ui.rows(("Start LBA", summary["target_lba"]),
-            ("Image", f"{summary['image_blocks']:,} blocks · volume {summary['volume_label']}"),
-            ("SHA-256", summary["image_sha256"]), ("Plan", summary["plan_path"]))
+    if details:
+        ui.section("Write details")
+        ui.rows(("Start LBA", summary["target_lba"]),
+                ("Image", f"{summary['image_blocks']:,} blocks · volume {summary['volume_label']}"),
+                ("SHA-256", summary["image_sha256"]), ("Plan", summary["plan_path"]))
 
 
 def require_confirmation_terminal():
@@ -249,13 +247,11 @@ def require_confirmation_terminal():
 def confirm_write(summary):
     require_confirmation_terminal()
     emit_dedicated_summary(summary, sys.stderr)
-    action = "APPEND" if summary["source_session"] else "WRITE"
-    token = f"{action} {summary['plan_id'][:12]}"
     ui = Terminal(sys.stderr)
     ui.line()
-    ui.line(f"   Type {ui.style(token, 'title')} to write once. Press Return to cancel.")
-    print(f"   {ui.symbol('›', '>')} ", file=sys.stderr, end="", flush=True)
-    return sys.stdin.readline().rstrip("\r\n") == token
+    print(f"   {ui.symbol('›', '>')}  {ui.style('Write to disc? [y/N]', 'title')} ",
+          file=sys.stderr, end="", flush=True)
+    return sys.stdin.readline().strip().casefold() in ("y", "yes")
 
 
 def run_burn(paths):

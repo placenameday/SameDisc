@@ -121,9 +121,10 @@ class Terminal(StringIO):
 
 
 def browse(line, *, terminal=True):
-    with (mock.patch("cli.sys.stdin", Terminal(line)),
+    with (mock.patch.dict(os.environ, {"TERM": "xterm-256color", "NO_COLOR": "1", "COLUMNS": "80"}),
+          mock.patch("cli.sys.stdin", Terminal(line)),
           redirect_stdout(Terminal() if terminal else StringIO()) as output,
-          redirect_stderr(StringIO()) as progress):
+          redirect_stderr(Terminal() if terminal else StringIO()) as progress):
         status = cli.main([])
     assert status == 0
     return output.getvalue(), progress.getvalue()
@@ -270,8 +271,10 @@ def check_workflow(work):
         assert "新增 B.txt" not in quiet and "Drag files" not in prompt and len(drive.write_hashes) == 2
         report, progress = browse(str(third).replace(" ", "\\ ") + "\n")
         assert "Sessions  2 recorded" in report and "Files     6" in report and "新增 B.txt" in report
-        assert "Write complete" in report and "Readback verified" in report and "Files on disc   7" in report
-        assert "Writing data · 37%" in progress and "Reading back · 100%" in progress
+        assert "Write complete" in report and "Readback verified" in report and "Files on disc  7" in report
+        assert "Next write LBA" not in report and "SHA-256" not in report
+        assert "37%  Writing data" in progress and "100%  Reading back" in progress
+        assert progress.split("\r\033[2K", 1)[1].count("\n") == 1
         files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
         verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])
         report = run_cli("inspect", "--history")

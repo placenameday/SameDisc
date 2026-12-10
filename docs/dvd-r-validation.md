@@ -5,7 +5,7 @@
 ## 第一张 · SameDisc 首刻
 
 1. 插入一张空白的单层 4.7 GB DVD-R，把 USB 光驱交给 Mac。运行 `./samedisc inspect --json`。预期介质为 `DVD-R`、原因为 `BLANK_DISC`。若类型、连接或状态有异常，先做只读检查。
-2. 运行 `./samedisc plan --blank-test-disc`。它识别 DVD-R 并准备内置 A 组的 4 个合成文件。核对光驱、目标地址 LBA 0、可用空间、预算和 SHA-256。经本次明确授权，再用 `./samedisc append --plan PLAN_PATH` 并输入确认短语。将 `PLAN_PATH` 替换为计划显示的路径。
+2. 运行 `./samedisc plan --blank-test-disc`。它识别 DVD-R 并准备内置 A 组的 4 个合成文件。核对光驱、目标地址 LBA 0、可用空间、预算和 SHA-256。经本次明确授权，再用 `./samedisc append --plan PLAN_PATH` 并按提示输入 `y`。将 `PLAN_PATH` 替换为计划显示的路径。
 3. 首刻结束后核对读回 SHA-256 和可继续追加状态。若需单独复查，运行 `./samedisc verify --plan PLAN_PATH`。用 Finder 打开合成目录，确认 4 个文件和中文名。记录真实起点、下一可写地址（NWA）以及剩余块数。
 4. 继续测 SameDisc 的第 2 段时，用 `./samedisc plan --test-disc work/cd-01-source/B/*`。它会先校验盘上的 A 组。经新一次授权再刻，确认最新目录中合计 6 个文件，A 组内容和数据地址保留。
 5. 在 Windows 资源管理器里核对 6 个文件。用 Nero 的继续多区段功能追加 C 组，保持盘可追加。回到 Mac 检查三段目录、8 个合成文件的路径和 SHA-256。完整的 DVD-02 验收还会用一个独立的合成文件，验证 SameDisc 能在 Nero 写完后接着刻。 [Nero 多区段说明](https://support.nero.com/en/support/solutions/articles/44002393128-how-to-burn-a-multisession-disc)

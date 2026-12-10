@@ -94,6 +94,17 @@ class ProgressLine:
     def __init__(self, stream):
         self.ui = Terminal(stream)
         self.active = False
+        self.frame = 0
+
+    @property
+    def live(self):
+        return self.ui.live
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.finish()
 
     def finish(self):
         if self.active:
@@ -105,14 +116,25 @@ class ProgressLine:
 
     def show(self, message, percent=None):
         try:
-            if percent is None or not self.ui.live or self.ui.width < 58:
-                self.finish()
+            if not self.live:
                 suffix = f" · {percent}%" if percent is not None else ""
                 arrow = self.ui.symbol("›", ">")
                 self.ui.line(f" {self.ui.style(arrow, 'title')}  {message}{suffix}", flush=True)
                 return
-            bar = self.ui.bar(percent, 18)
-            print(f"\r\033[2K {bar} {percent:3d}%  {message}", file=self.ui.stream, end="", flush=True)
+            width = max(1, min(18, self.ui.width // 3))
+            if percent is None:
+                segment = min(3, width)
+                offset = self.frame % (width - segment + 1)
+                fill = self.ui.style(self.ui.symbol("━", "=") * segment, "title")
+                rest = self.ui.symbol("─", "-")
+                bar = rest * offset + fill + rest * (width - offset - segment)
+                label = message
+                self.frame += 1
+            else:
+                bar = self.ui.bar(percent, width)
+                label = f"{percent:3d}%  {message}"
+            label = label[:max(1, self.ui.width - width - 3)]
+            print(f"\r\033[2K {bar}  {label}", file=self.ui.stream, end="", flush=True)
             self.active = True
         except (OSError, ValueError):
             # Terminal output can disappear while the drive is still running.

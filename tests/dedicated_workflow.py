@@ -21,6 +21,7 @@ from cli_plan import CliError
 import dedicated_cd
 from fixture_disc import FREE_BLOCKS, NEXT_LBA, make_disc, raw_sector, read_disc
 import physical
+from terminal_ui import ProgressLine
 
 
 class FileDrive:
@@ -72,7 +73,7 @@ class FileDrive:
 
         yield sector
 
-    def write(self, image, _lock_fd):
+    def write(self, image, _lock_fd, _progress):
         self.writes += 1
         if self.fail_write:
             raise subprocess.TimeoutExpired("mock write", 1)
@@ -126,7 +127,7 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
         assert physical.append_once(path, lambda _: False)["status"] == "cancelled"
         assert drive.writes == 0 and not physical._attempt_path(plan).exists()
 
-        with mock.patch("sys.stdin", StringIO("APPEND forged\n")), redirect_stdout(StringIO()) as stdout:
+        with mock.patch("sys.stdin", StringIO("yes\n")), redirect_stdout(StringIO()) as stdout:
             assert cli.main(["append", "--plan", str(path), "--json"]) == 1
             assert json.loads(stdout.getvalue())["reason"] == "CONFIRMATION_REQUIRED"
         assert drive.writes == 0
@@ -158,10 +159,10 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
         drive.fail_write = uncertain
         drive.exit_code = native_exit
 
-        def try_verify_during_write(image, lock_fd):
+        def try_verify_during_write(image, lock_fd, progress):
             with mock.patch("physical.current_disc", side_effect=AssertionError("device is writing")):
                 assert physical.verify_plan(path)["status"] == "write_in_progress"
-            return drive.write(image, lock_fd)
+            return drive.write(image, lock_fd, progress)
 
         with mock.patch("physical._burn_image", side_effect=try_verify_during_write):
             report = physical.append_once(path, lambda ready: ready["image_sha256"] == plan["image_sha256"])
@@ -224,7 +225,8 @@ def test_interrupt(work):
     try:
         with (mock.patch("physical.subprocess.Popen", side_effect=command),
               redirect_stderr(StringIO()) as progress):
-            result = physical._burn_image(work / "fake.iso", fd)
+            with ProgressLine(progress) as display:
+                result = physical._burn_image(work / "fake.iso", fd, display)
     finally:
         os.close(fd)
     assert result.returncode == 0
@@ -254,7 +256,7 @@ def test_first_session(work):
             raise DiscStatusError("NOT_BLANK_CD", "The disc now contains a recorded session.")
         return blank.copy()
 
-    def write_first(image, _lock_fd):
+    def write_first(image, _lock_fd, _progress):
         assert not drive.writes
         drive.writes += 1
         drive.source = image.read_bytes()
@@ -313,7 +315,8 @@ def test_failed_media(work):
     path = work / "plan.json"
     for reason, expected in (("DEVICE_BUSY", "awaiting_readback"), ("READ_ONLY_MEDIA", "verify_failed")):
         with mock.patch("physical.current_disc", side_effect=DiscStatusError(reason, "fixture")):
-            report = physical._readback_status(path, plan, native_exit=0, write_reason=None)
+            report = physical._readback_status(path, plan, native_exit=0, write_reason=None,
+                                               progress=ProgressLine(StringIO()))
         assert report["status"] == expected and report["reason"] == reason
     size = subprocess.CompletedProcess("mock size", 0, b"Blocks needed: 200\n", b"")
     capacity = physical.SESSION_OVERHEAD + 200
@@ -360,9 +363,9 @@ def test_default_burn(work):
         assert drive.writes == 0
         return blank.copy()
 
-    def write(image, lock_fd):
+    def write(image, lock_fd, progress):
         if drive.writes:
-            return drive.write(image, lock_fd)
+            return drive.write(image, lock_fd, progress)
         drive.source = image.read_bytes()
         drive.base = replace(drive.base, blocks=len(drive.source) // BLOCK)
         drive.writes = 1
@@ -377,12 +380,13 @@ def test_default_burn(work):
         assert summary["target_session"] == drive.writes + 1
         assert summary["retained_files"] == drive.writes
         assert summary["selected_names"] == [extra.name if drive.writes else first.name]
-        action = "APPEND" if drive.writes else "WRITE"
-        answer = f"{action} {summary['plan_id'][:12]}\n"
+        answer = " Y \n" if drive.writes else "yes\n"
         with (mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)),
               redirect_stderr(StringIO()) as prompt):
             accepted = confirm_write(summary)
-        assert "Selected" in prompt.getvalue() and summary["selected_names"][0] in prompt.getvalue()
+        output = prompt.getvalue()
+        assert "Selected" in output and summary["selected_names"][0] in output
+        assert "[y/N]" in output and all(label not in output for label in ("Start LBA", "Image", "SHA-256", "Plan"))
         return accepted
 
     def burn(path, expected):
@@ -402,8 +406,9 @@ def test_default_burn(work):
           mock.patch("physical.subprocess.check_output", return_value=b"1  vendor Test Optical Drive  1 USB Unsupported\n"),
           mock.patch("physical.sleep", side_effect=lambda _: setattr(drive, "ejected", False)) as settle,
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True))):
-        with mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: "\n")):
-            assert "plan_path" not in burn(first, "cancelled")
+        for answer in ("\n", "n\n", "No\n", "maybe\n", ""):
+            with mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)):
+                assert "plan_path" not in burn(first, "cancelled")
         assert not list(physical._application_root().glob("cd-r-*"))
         assert drive.writes == 0
 
@@ -424,6 +429,9 @@ def test_default_burn(work):
             preview = json.loads(stdout.getvalue())
             assert preview["retained_files"] == 1 and preview["target_session"] == 2 and drive.writes == 1
             assert Path(preview["plan_path"]).is_file()
+            with redirect_stdout(StringIO()) as stdout:
+                cli.emit(preview, False)
+            assert all(label in stdout.getvalue() for label in ("Start LBA", "Image", "SHA-256", "Plan"))
             written = burn(extra, "verified")
             assert written["session"] == 2 and written["files"] == 2
     assert drive.writes == 2 and settle.call_count == 2

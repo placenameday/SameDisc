@@ -148,11 +148,15 @@ def check_terminal_output():
         ui.heading("Disc overview")
         ui.directory([("资料", True, 0), ("资料/说明.txt", False, 24)])
         progress = ProgressLine(stream)
+        progress.show("Writing")
         progress.show("Writing", 37)
+        progress.show("Waiting for disc")
+        progress.show("Reading back", 100)
         progress.finish()
         report = stream.getvalue()
         assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt  24 B" in report
         assert "\r\033[2K" in report and "37%" in report and report.endswith("\n")
+        assert report.split("\r\033[2K", 1)[1].count("\n") == 1
         assert "\033[" not in report.replace("\r\033[2K", "")
 
     for stream in (Console(), StringIO()):

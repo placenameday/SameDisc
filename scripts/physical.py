@@ -1,6 +1,6 @@
 """One authorized write to a verified optical disc and independent readback."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 from hashlib import sha256
@@ -212,24 +212,25 @@ def prepare_selected(paths):
 def burn_selected(paths, confirm):
     prepared = prepare_selected(paths)
     path = Path(prepared["plan_path"])
-    try:
-        result = append_once(path, confirm)
-    except (KeyboardInterrupt, CliError, InvalidImage, OSError, subprocess.SubprocessError):
-        _discard_unstarted(path, prepared)
-        raise
-    if result["status"] == "cancelled" and _discard_unstarted(path, prepared):
-        result.pop("plan_path")
-    # macOS can briefly report busy or no media while the written disc is being rediscovered.
-    if result["status"] == "awaiting_readback":
-        print("Waiting for the disc to become readable…", file=sys.stderr, flush=True)
-    deadline = monotonic() + READBACK_GRACE_SECONDS
-    try:
-        while result["status"] == "awaiting_readback" and monotonic() < deadline:
-            sleep(2)
-            result = verify_plan(path)
-    except KeyboardInterrupt:
-        return {**result, "reason": "READBACK_INTERRUPTED"}
-    return result
+    with ProgressLine(sys.stderr) as progress:
+        try:
+            result = append_once(path, confirm, progress=progress)
+        except (KeyboardInterrupt, CliError, InvalidImage, OSError, subprocess.SubprocessError):
+            _discard_unstarted(path, prepared)
+            raise
+        if result["status"] == "cancelled" and _discard_unstarted(path, prepared):
+            result.pop("plan_path")
+        # macOS can briefly report busy or no media while the written disc is being rediscovered.
+        if result["status"] == "awaiting_readback":
+            progress.show("Waiting for disc")
+        deadline = monotonic() + READBACK_GRACE_SECONDS
+        try:
+            while result["status"] == "awaiting_readback" and monotonic() < deadline:
+                sleep(2)
+                result = verify_plan(path, progress=progress)
+        except KeyboardInterrupt:
+            return {**result, "reason": "READBACK_INTERRUPTED"}
+        return result
 
 
 def _is_sha256(value):
@@ -370,7 +371,7 @@ NATIVE_PERCENT = re.compile(rb"(?:\[[ #*=<>.:-]*\]\s*)?(\d{1,3})\s*%")
 
 
 def _watch_writer(stream, progress):
-    stage = "Writing the disc"
+    stage = "Writing"
     percent = None
     pending = b""
     start = last_update = monotonic()
@@ -388,7 +389,7 @@ def _watch_writer(stream, progress):
                     for pattern, label in NATIVE_STAGES:
                         if re.fullmatch(pattern, frame) and label != stage:
                             stage, percent = label, None
-                            progress.show(f"{stage}…")
+                            progress.show(stage)
                             last_update = monotonic()
                             break
                     match = NATIVE_PERCENT.fullmatch(frame)
@@ -397,14 +398,13 @@ def _watch_writer(stream, progress):
                         progress.show(stage, percent)
                         last_update = monotonic()
             now = monotonic()
-            if now - last_update >= 10:
-                progress.show(f"{stage} · {int(now - start)}s elapsed")
+            if progress.live and now - last_update >= 1:
+                progress.show(f"{stage} · {int(now - start)}s", percent)
                 last_update = now
 
 
-def _burn_image(image, lock_fd):
-    progress = ProgressLine(sys.stderr)
-    progress.show("Writing the approved disc session. Wait for readback before ejecting the disc.")
+def _burn_image(image, lock_fd, progress):
+    progress.show("Writing")
     # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
     with (_ignore_terminal_interrupts(),
           subprocess.Popen(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
@@ -415,8 +415,6 @@ def _burn_image(image, lock_fd):
             _watch_writer(writer.stdout, progress)
         except OSError:
             writer.communicate()
-        finally:
-            progress.finish()
     return writer
 
 
@@ -453,7 +451,11 @@ def _record_outcome(plan, *, burn_started, native_exit=None, reason=None):
         return
 
 
-def append_once(plan_path, confirm):
+def _progress_scope(existing):
+    return ProgressLine(sys.stderr) if existing is None else nullcontext(existing)
+
+
+def append_once(plan_path, confirm, *, progress=None):
     plan = _load_ready(plan_path)
     _ensure_unused(plan)
     _check_ready(plan_path, plan)
@@ -462,7 +464,7 @@ def append_once(plan_path, confirm):
     if not confirm(summary):
         return {"status": "cancelled", "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
 
-    with _drive_lock() as lock_fd:
+    with _drive_lock() as lock_fd, _progress_scope(progress) as display:
         _ensure_unused(plan)
         image = _check_ready(plan_path, plan)
         disc = plan["disc"]
@@ -476,13 +478,13 @@ def append_once(plan_path, confirm):
         _require_same_disc(disc)
         try:
             with _ignore_terminal_interrupts():
-                return _attempt_write(image, plan_path, plan, lock_fd)
+                return _attempt_write(image, plan_path, plan, lock_fd, display)
         except KeyboardInterrupt:
             return {"status": "write_unknown", "reason": "READBACK_INTERRUPTED",
                     "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
 
 
-def _attempt_write(image, plan_path, plan, lock_fd):
+def _attempt_write(image, plan_path, plan, lock_fd, progress):
     try:
         write_plan(_attempt_path(plan), {"plan_id": plan["plan_id"],
                                          "attempted_at": datetime.now(timezone.utc).isoformat()}, durable=True)
@@ -498,21 +500,20 @@ def _attempt_write(image, plan_path, plan, lock_fd):
         _record_outcome(plan, burn_started=False, reason=reason)
         return {"status": "not_written", "reason": reason, "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
     try:
-        native_exit = _burn_image(image, lock_fd).returncode
+        native_exit = _burn_image(image, lock_fd, progress).returncode
     except (OSError, subprocess.SubprocessError):
         native_exit = None
     reason = "WRITE_RESULT_UNAVAILABLE" if native_exit is None else "NATIVE_WRITE_FAILED" if native_exit else None
     _record_outcome(plan, burn_started=True, native_exit=native_exit, reason=reason)
-    return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=reason)
+    return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=reason, progress=progress)
 
 
-def _readback_status(plan_path, plan, *, native_exit, write_reason):
+def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
     write_reported = native_exit == 0
     expected = plan["disc"]
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
                "write_reason": write_reason}
     last_progress = monotonic()
-    progress = ProgressLine(sys.stderr)
 
     def read_progress(done, total):
         nonlocal last_progress
@@ -532,7 +533,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
-        progress.show("Reading back the recorded session…")
+        progress.show("Reading back")
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),
@@ -542,8 +543,6 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else
                   "READBACK_FAILED" if isinstance(error, OSError) else "READBACK_MISMATCH")
         return {**context, "status": status, "reason": reason}
-    finally:
-        progress.finish()
     result = {**context, "status": "verified", "medium": expected["medium"], **checked}
     try:
         (plan_path.parent / IMAGE_NAME).unlink(missing_ok=True)
@@ -552,7 +551,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
     return result
 
 
-def verify_plan(plan_path):
+def verify_plan(plan_path, *, progress=None):
     plan = _load_ready(plan_path)
     if not os.path.lexists(_attempt_path(plan)):
         raise CliError("NO_WRITE_ATTEMPT", "The plan has no recorded write to verify.")
@@ -561,7 +560,7 @@ def verify_plan(plan_path):
         raise CliError("INVALID_PLAN", "The write record does not match this plan.")
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"]}
     try:
-        with _drive_lock(shared=True):
+        with _drive_lock(shared=True), _progress_scope(progress) as display:
             outcome_path = _attempt_path(plan).with_suffix(".outcome.json")
             outcome = read_private_json(outcome_path) if os.path.lexists(outcome_path) else {}
             if not isinstance(outcome, dict) or (outcome and outcome.get("plan_id") != plan["plan_id"]):
@@ -571,7 +570,8 @@ def verify_plan(plan_path):
             native_exit = 0 if outcome.get("tool_completed") is True else outcome.get("native_exit")
             if native_exit is not None and type(native_exit) is not int:
                 raise CliError("INVALID_PLAN", "The recorded native write result is invalid.")
-            return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"))
+            return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
+                                    progress=display)
     except CliError as error:
         if error.reason != "DEVICE_BUSY":
             raise
