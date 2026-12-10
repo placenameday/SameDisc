@@ -16,6 +16,8 @@ from unittest import mock
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
 from cli import confirm_write, emit, emit_disc
+from cli import main as cli_main
+from cli_plan import ensure_space
 from fixture_disc import read_disc
 from terminal_ui import ProgressLine, Terminal
 
@@ -285,12 +287,33 @@ def check_review_and_results():
         assert len(success.getvalue().splitlines()) == 1
         assert "\033[1;31m×\033[0m" in error.getvalue() and "Could not verify" in error.getvalue()
 
+        required, free = 332800, 309248
+        with mock.patch("cli.run_burn", side_effect=lambda _: ensure_space(required, free)):
+            with redirect_stderr(Console()) as rejected:
+                assert cli_main(["会议记录.pdf"]) == 1
+            blank, status, amounts, hint = rejected.getvalue().splitlines()
+            assert blank == "" and "\033[1;31m×\033[0m" in status and "Not enough disc space" in status
+            assert "650.0 MiB needed" in amounts and "604.0 MiB writable" in amounts
+            assert "Use less data or a new disc." in hint
+            with redirect_stdout(StringIO()) as report:
+                assert cli_main(["会议记录.pdf", "--json"]) == 1
+            result = json.loads(report.getvalue())
+            assert result["reason"] == "INSUFFICIENT_SPACE"
+            assert (result["required_blocks"], result["free_blocks"]) == (required, free)
+
     with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "32", "NO_COLOR": "1"}):
         stream = Console()
         Terminal(stream).status("Verified", details=("Session 4", "00:01:42", "62.0 MiB writable"))
         plain = stream.getvalue()
         assert "✓ Verified" in plain and "62.0 MiB writable" in plain and "\033[" not in plain
         assert all(len(line) < 32 for line in plain.splitlines())
+        with (mock.patch("cli.run_burn", side_effect=lambda _: ensure_space(309249, 309248)),
+              redirect_stderr(Console()) as rejected):
+            assert cli_main(["会议记录.pdf"]) == 1
+        assert rejected.getvalue().splitlines() == [
+            "", "   × Not enough disc space", "   604.0 MiB needed", "   604.0 MiB writable", "   2.0 KiB short",
+            "   Use less data or a new disc.",
+        ]
     print("PASS review, success and failure use semantic symbols, color and narrow-terminal wrapping")
 
 

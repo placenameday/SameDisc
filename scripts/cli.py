@@ -32,7 +32,7 @@ HINTS = {
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
     "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
-    "INSUFFICIENT_SPACE": "Select fewer new files and create a new plan, or use a fresh disc.",
+    "INSUFFICIENT_SPACE": "Use less data or a new disc.",
     "FILE_TOO_LARGE": "Select a smaller file or split it into parts under 4 GiB before adding it to a disc.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
@@ -169,6 +169,19 @@ def emit(result, json_output, *, compact=False):
         if hint:
             report["hint"] = hint
         print(json.dumps(report, ensure_ascii=False))
+    elif result["status"] == "rejected" and result.get("reason") == "INSUFFICIENT_SPACE":
+        ui = Terminal(sys.stderr)
+        required = result["required_blocks"] * BLOCK
+        available = result["free_blocks"] * BLOCK
+        needed = byte_size(required)
+        writable = byte_size(available)
+        amounts = [f"{needed} needed", f"{writable} writable"]
+        if needed == writable:
+            amounts.append(f"{byte_size(required - available)} short")
+        ui.line()
+        ui.status("Not enough disc space", "bad")
+        ui.details(*amounts, emphasize_first=True)
+        ui.details(hint)
     elif result["status"] == "rejected":
         ui = Terminal(sys.stderr)
         ui.heading("Could not continue")
