@@ -158,7 +158,7 @@ def check_workflow(work):
           mock.patch("cli.confirm_write", approve)):
         assert run_cli("inspect", status_code=1, reason="BLANK_DISC")["medium"] == "DVD-R"
         report, prompt = browse("\n")
-        assert "0 recorded sessions · 0 files" in report and "ready for first write" in report
+        assert "Sessions  0 recorded" in report and "Files     0" in report and "ready for first write" in report
         assert "Drag files" in prompt and run_cli()["recorded_sessions"] == 0
         drive.medium = "DVD+R"
         run_cli(third, status_code=1, reason="UNSUPPORTED_MEDIA")
@@ -196,7 +196,7 @@ def check_workflow(work):
         drive.closed = True
         assert not run_cli("inspect", reason="DISC_CLOSED")["appendable"]
         report, prompt = browse("\n")
-        assert "writing unavailable" in report and "ascii.txt" in report and "Drag files" not in prompt
+        assert "Writing unavailable" in report and "ascii.txt" in report and "Drag files" not in prompt
         drive.closed = False
         drive.damaged = True
         run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="DAMAGED_TRACK")
@@ -269,8 +269,8 @@ def check_workflow(work):
         quiet, prompt = browse(shlex.quote(str(third)) + "\n", terminal=False)
         assert "新增 B.txt" not in quiet and "Drag files" not in prompt and len(drive.write_hashes) == 2
         report, progress = browse(str(third).replace(" ", "\\ ") + "\n")
-        assert "2 recorded sessions · 6 files" in report and "新增 B.txt" in report
-        assert "Write complete and readback verified" in report and "session 3 · 7 files" in report
+        assert "Sessions  2 recorded" in report and "Files     6" in report and "新增 B.txt" in report
+        assert "Write complete" in report and "Readback verified" in report and "Files on disc   7" in report
         assert "Writing data · 37%" in progress and "Reading back · 100%" in progress
         files, dirs = read_image(drive.disc, drive.addresses[2], drive.ranges)
         verify(files, dirs, {**expected, third.name: third.read_bytes()}, second_files, drive.ranges[-1])

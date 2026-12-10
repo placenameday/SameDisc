@@ -22,6 +22,7 @@ MODULES = (
     "scripts/joliet_names.py",
     "scripts/physical.py",
     "scripts/session_image.py",
+    "scripts/terminal_ui.py",
     "fixtures/fixture_disc.py",
     "fixtures/sessions.py",
 )

@@ -18,6 +18,7 @@ from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
+from terminal_ui import Terminal, byte_size, text_value
 
 
 VERSION = "0.1.0-alpha.2.dev0"
@@ -96,6 +97,42 @@ def inspect_fixture(fixture):
             "free_blocks": FREE_BLOCKS, "appendable": True}
 
 
+def emit_disc(result, ui):
+    if result.get("blank"):
+        state = "Blank disc · ready for first write"
+    else:
+        state = "Ready to append" if result["appendable"] else "Writing unavailable"
+    ui.heading("Disc overview")
+    ui.status(state, "good" if result["appendable"] else "warning")
+
+    drive = f"Synthetic {result['fixture']} source" if "fixture" in result else result.get("drive") or "Optical drive"
+    available = result["free_blocks"]
+    rows = [("Drive", drive), ("Media", result["medium"])]
+    if "recorded_sessions" in result:
+        rows.append(("Sessions", f"{result['recorded_sessions']} recorded"))
+    if "session" in result and result["session"] != result.get("recorded_sessions"):
+        rows.append(("Latest", f"Session {result['session']}"))
+    if "files" in result:
+        rows.append(("Files", result["files"]))
+    if "recorded_blocks" in result:
+        rows.append(("Recorded", byte_size(result["recorded_blocks"] * BLOCK)))
+    rows.append(("Free", "Unknown" if available is None else byte_size(available * BLOCK)))
+    if "source_format" in result:
+        rows.append(("Format", " / ".join([*result["filesystems"], result["source_format"]])))
+    ui.rows(*rows)
+
+    if listing := result.get("directory_listing"):
+        ui.section("Files on disc")
+        ui.directory(listing)
+    if "history" in result:
+        ui.section("Session history")
+        ui.rows(*[(f"Session {session['session']}", session.get("message") or f"{session['files']} files checked")
+                  for session in result["history"]])
+    if result.get("message"):
+        ui.line()
+        ui.line("   " + text_value(result["message"]))
+
+
 def emit(result, json_output):
     hint = HINTS.get(result.get("reason"))
     if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
@@ -114,39 +151,18 @@ def emit(result, json_output):
             report["hint"] = hint
         print(json.dumps(report, ensure_ascii=False))
     elif result["status"] == "rejected":
+        ui = Terminal(sys.stderr)
+        ui.heading("Could not continue")
+        ui.status(result["message"], "bad")
         if result.get("drive"):
-            medium = f" · {result['medium']!r}" if result.get("medium") else ""
-            print(f"Optical drive {result['drive']!r}{medium}", file=sys.stderr)
-        print(f"samedisc: {result['message']}", file=sys.stderr)
+            ui.rows(("Drive", result["drive"]), ("Media", result.get("medium", "No disc")))
         if hint:
-            print(hint, file=sys.stderr)
+            ui.line("   " + hint)
     elif result["status"] == "inspected":
-        title = f"Synthetic {result['fixture']} source" if "fixture" in result else result.get("drive") or "Optical drive"
-        available = result["free_blocks"]
-        capacity = "free space unknown" if available is None else f"{available * BLOCK / (1024 * 1024):.1f} MiB available"
-        state = ("blank, ready for first write" if result.get("blank") else
-                 "open for append" if result["appendable"] else "writing unavailable")
-        print(f"{title} · {result['medium']} · {state} · {capacity}")
-        if "recorded_sessions" in result:
-            count = result["recorded_sessions"]
-            files = f" · {result['files']} files" if "files" in result else " · file list unavailable"
-            used = result["recorded_blocks"] * BLOCK / (1024 * 1024)
-            print(f"{count} recorded {'session' if count == 1 else 'sessions'}{files} · {used:.1f} MiB recorded")
-        if "source_format" in result:
-            files = f" · {result['files']} files" if "recorded_sessions" not in result else ""
-            print(f"Session {result['session']} · {result['source_format']}{files}")
-        if listing := result.get("directory_listing"):
-            print("Files on disc")
-            for path, directory, size in listing:
-                print(f"  {path + '/'!r}" if directory else f"  {path!r} · {size:,} B")
-        if result.get("message"):
-            print(result["message"])
+        ui = Terminal(sys.stdout)
+        emit_disc(result, ui)
         if hint:
-            print(hint)
-        if "history" in result:
-            for session in result["history"]:
-                detail = session.get("message") or f"directory verified · {session['files']} files listed"
-                print(f"Session {session['session']} · {detail}")
+            ui.line("   " + hint)
     elif result["status"] == "planned":
         print(f"Synthetic {result['fixture']} source · keep {result['old_files']} files · add {result['new_files']} files")
         print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
@@ -155,27 +171,38 @@ def emit(result, json_output):
     elif result["status"] == "ready":
         emit_dedicated_summary(result, sys.stdout)
     elif result["status"] == "cancelled":
-        print("Operation cancelled.")
+        Terminal(sys.stdout).status("Operation cancelled.", "warning")
     elif result["status"] == "not_written":
-        print(f"Writing did not start · {result['reason']}")
+        ui = Terminal(sys.stdout)
+        ui.heading("Write stopped")
+        ui.status("Writing did not start", "warning")
+        ui.rows(("Reason", result["reason"]))
         if hint:
-            print(hint)
+            ui.line("   " + hint)
     elif result["status"] == "write_in_progress":
-        print("The drive is in use by a SameDisc write. Wait before reading back or ejecting the disc.")
+        ui = Terminal(sys.stdout)
+        ui.heading("Drive busy")
+        ui.status("SameDisc is writing. Wait before reading back or ejecting the disc.", "warning")
     elif result["status"] == "verified" and "image_path" not in result:
-        medium = f"{result['medium']} · " if "medium" in result else ""
-        print(f"Write complete and readback verified · {medium}session {result['session']} · {result['files']} files")
-        print(f"Disc remains open · {result['free_blocks'] * BLOCK / (1024 * 1024):.1f} MiB free "
-              f"· next writable LBA {result['next_lba']}")
-        print(f"SHA-256 {result['image_sha256']}")
+        ui = Terminal(sys.stdout)
+        ui.heading("Write complete")
+        ui.status("Readback verified · Disc remains open")
+        ui.rows(("Session", f"{result['session']} · {result.get('medium', 'Optical disc')}"),
+                ("Files on disc", result["files"]),
+                ("Free", byte_size(result["free_blocks"] * BLOCK)),
+                ("Next write LBA", result["next_lba"]))
+        ui.line()
+        ui.rows(("SHA-256", result["image_sha256"]))
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
         messages = {"awaiting_readback": "Write completed. Waiting to read back the disc.",
                     "verify_failed": "Could not verify the written session.", "write_unknown": "Write outcome is uncertain."}
-        print(result.get("message") or messages[result["status"]])
+        ui = Terminal(sys.stdout)
+        ui.heading("Readback")
+        ui.status(result.get("message") or messages[result["status"]], "warning")
         if result.get("reason"):
-            print(f"Reason {result['reason']}")
+            ui.rows(("Reason", result["reason"]))
         if hint:
-            print(hint)
+            ui.line("   " + hint)
     else:
         print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
         print(f"Image {result['image_path']}")
@@ -183,25 +210,35 @@ def emit(result, json_output):
 
 
 def emit_dedicated_summary(summary, stream):
-    print(f"{summary['drive']} ({summary['device']}) · {summary['medium']} · {summary['disc']}", file=stream)
-    session = (f"Session {summary['source_session']} → {summary['target_session']}" if summary['source_session']
-               else "First session")
-    print(f"{session} · LBA {summary['target_lba']} · keep open", file=stream)
+    ui = Terminal(stream)
+    arrow = ui.symbol("→", "->")
+    ui.heading("Review append" if summary["source_session"] else "Review first write")
+    ui.status("Disc stays open for another session")
+    session = (f"{summary['source_session']} {arrow} {summary['target_session']}"
+               if summary["source_session"] else str(summary["target_session"]))
     retained = summary.get("retained_files")
-    files = f"Add {summary['new_files']} files"
+    files = f"{summary['new_files']} added"
     if retained is not None and summary["source_session"]:
-        files = f"Keep {retained} files · {files}"
-    print(files, file=stream)
+        files = f"{retained} kept · {files}"
+    ui.rows(("Drive", f"{summary['drive']} ({summary['device']})"),
+            ("Target", f"{summary['medium']} · {summary['disc']}"),
+            ("Session", session), ("Files", files),
+            ("Space", f"{byte_size(summary['budget_blocks'] * BLOCK)} needed / "
+             f"{byte_size(summary['free_blocks'] * BLOCK)} free"))
+    if ui.live and ui.width >= 40:
+        percent = min(100, summary["budget_blocks"] * 100 // max(1, summary["free_blocks"]))
+        ui.line(f"            {ui.bar(percent)} {percent}% of free space")
     selected = summary.get("selected_names", [])
     if selected:
-        names = ", ".join(repr(name) for name in selected[:6])
-        suffix = f" and {len(selected) - 6} more" if len(selected) > 6 else ""
-        print(f"Selected {names}{suffix}", file=stream)
-    mib = BLOCK / (1024 * 1024)
-    print(f"Budget {summary['budget_blocks'] * mib:.1f} MiB of {summary['free_blocks'] * mib:.1f} MiB free "
-          f"· prepared {summary['image_blocks']} blocks · volume {summary['volume_label']}", file=stream)
-    print(f"SHA-256 {summary['image_sha256']}", file=stream)
-    print(f"Plan {summary['plan_path']}", file=stream)
+        ui.section("Selected")
+        for name in selected[:6]:
+            ui.line(f"   {ui.symbol('•', '-')}  {text_value(name)}")
+        if len(selected) > 6:
+            ui.line("      " + ui.style(f"+ {len(selected) - 6} more selected items", "muted"))
+    ui.section("Write details")
+    ui.rows(("Start LBA", summary["target_lba"]),
+            ("Image", f"{summary['image_blocks']:,} blocks · volume {summary['volume_label']}"),
+            ("SHA-256", summary["image_sha256"]), ("Plan", summary["plan_path"]))
 
 
 def require_confirmation_terminal():
@@ -214,7 +251,10 @@ def confirm_write(summary):
     emit_dedicated_summary(summary, sys.stderr)
     action = "APPEND" if summary["source_session"] else "WRITE"
     token = f"{action} {summary['plan_id'][:12]}"
-    print(f"Type {token} to write this session once, or press Enter to cancel: ", file=sys.stderr, end="", flush=True)
+    ui = Terminal(sys.stderr)
+    ui.line()
+    ui.line(f"   Type {ui.style(token, 'title')} to write once. Press Return to cancel.")
+    print(f"   {ui.symbol('›', '>')} ", file=sys.stderr, end="", flush=True)
     return sys.stdin.readline().rstrip("\r\n") == token
 
 
@@ -232,8 +272,10 @@ def browse_disc(json_output):
     emit(report, json_output)
     if not interactive or not report["appendable"]:
         return None
-    print("Drag files or folders here and press Return. Press Return on an empty line to exit.",
-          file=sys.stderr, flush=True)
+    ui = Terminal(sys.stderr)
+    ui.line()
+    ui.line("   Drag files or folders here. Press Return on an empty line to exit.")
+    print(f"   {ui.symbol('›', '>')} ", file=sys.stderr, end="", flush=True)
     try:
         paths = shlex.split(sys.stdin.readline())
     except ValueError as error:

@@ -2,6 +2,7 @@
 """Exercise the CLI against synthetic Nero and Windows sources."""
 
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
 from fixture_disc import read_disc
+from terminal_ui import ProgressLine, Terminal
 
 
 def cli(work, *arguments, reason=None):
@@ -115,6 +118,7 @@ def check_bundle(work):
             "__main__.py", "LICENSE", "append_image.py", "cd_device.py", "check_cd01.py",
             "cli.py", "cli_plan.py", "dedicated_cd.py", "disc_diagnostics.py", "iso9660.py",
             "joliet_names.py", "physical.py", "session_image.py", "fixture_disc.py", "sessions.py",
+            "terminal_ui.py",
         }
     env = {**os.environ, "TMPDIR": str(work), "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"]))}
     env.pop("PYTHONPATH", None)
@@ -133,6 +137,33 @@ def check_bundle(work):
     print("PASS standalone samedisc on PATH, outside the checkout, with Chinese and spaces in a selected path")
 
 
+def check_terminal_output():
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80", "NO_COLOR": "1"}):
+        stream = Console()
+        ui = Terminal(stream)
+        ui.heading("Disc overview")
+        ui.directory([("资料", True, 0), ("资料/说明.txt", False, 24)])
+        progress = ProgressLine(stream)
+        progress.show("Writing", 37)
+        progress.finish()
+        report = stream.getvalue()
+        assert "◉  SameDisc" in report and "└─ 资料/" in report and "└─ 说明.txt  24 B" in report
+        assert "\r\033[2K" in report and "37%" in report and report.endswith("\n")
+        assert "\033[" not in report.replace("\r\033[2K", "")
+
+    for stream in (Console(), StringIO()):
+        with mock.patch.dict(os.environ, {"TERM": "dumb", "COLUMNS": "32"}):
+            Terminal(stream).heading("Disc overview")
+            ProgressLine(stream).show("Writing", 37)
+        plain = stream.getvalue()
+        assert "*  SameDisc" in plain and "Writing · 37%" in plain and "\033[" not in plain
+    print("PASS terminal hierarchy, CJK tree, in-place progress, NO_COLOR and plain-text rendering")
+
+
 if __name__ == "__main__":
     for fixture_name, mode in (("nero", "Mode 1"), ("windows", "Mode 2 XA Form 1")):
         with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
@@ -141,3 +172,4 @@ if __name__ == "__main__":
         check_rejections(Path(folder))
     with TemporaryDirectory(prefix="samedisc-bundle-test-") as folder:
         check_bundle(Path(folder))
+    check_terminal_output()

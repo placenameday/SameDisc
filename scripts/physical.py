@@ -29,6 +29,7 @@ from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
+from terminal_ui import ProgressLine
 
 
 IMAGE_NAME = "session.iso"
@@ -358,14 +359,6 @@ def _ignore_terminal_interrupts():
         signal.signal(signal.SIGINT, previous)
 
 
-def _progress(message):
-    try:
-        print(message, file=sys.stderr, flush=True)
-    except (OSError, ValueError):
-        # A closed terminal or pipe must not interfere with an active burn.
-        pass
-
-
 NATIVE_STAGES = (
     (rb"Preparing(?: track \d+)?\s*\.\.\.", "Preparing the drive"),
     (rb"Writing(?: track \d+)?\s*\.\.\.", "Writing data"),
@@ -376,7 +369,7 @@ NATIVE_STAGES = (
 NATIVE_PERCENT = re.compile(rb"(?:\[[ #*=<>.:-]*\]\s*)?(\d{1,3})\s*%")
 
 
-def _watch_writer(stream):
+def _watch_writer(stream, progress):
     stage = "Writing the disc"
     percent = None
     pending = b""
@@ -395,22 +388,23 @@ def _watch_writer(stream):
                     for pattern, label in NATIVE_STAGES:
                         if re.fullmatch(pattern, frame) and label != stage:
                             stage, percent = label, None
-                            _progress(f"{stage}…")
+                            progress.show(f"{stage}…")
                             last_update = monotonic()
                             break
                     match = NATIVE_PERCENT.fullmatch(frame)
                     if match and (value := int(match[1])) <= 100 and (percent is None or value > percent):
                         percent = value
-                        _progress(f"{stage} · {percent}%")
+                        progress.show(stage, percent)
                         last_update = monotonic()
             now = monotonic()
             if now - last_update >= 10:
-                _progress(f"{stage} · {int(now - start)}s elapsed")
+                progress.show(f"{stage} · {int(now - start)}s elapsed")
                 last_update = now
 
 
 def _burn_image(image, lock_fd):
-    _progress("Writing the approved disc session. Wait for readback before ejecting the disc.")
+    progress = ProgressLine(sys.stderr)
+    progress.show("Writing the approved disc session. Wait for readback before ejecting the disc.")
     # A terminal interrupt or wrapper timeout must not kill a writer using write-once media.
     with (_ignore_terminal_interrupts(),
           subprocess.Popen(["/usr/bin/drutil", "-drive", "usb", "-drive", "1", "burn", "-appendable",
@@ -418,9 +412,11 @@ def _burn_image(image, lock_fd):
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
                            pass_fds=(lock_fd,)) as writer):
         try:
-            _watch_writer(writer.stdout)
+            _watch_writer(writer.stdout, progress)
         except OSError:
             writer.communicate()
+        finally:
+            progress.finish()
     return writer
 
 
@@ -516,12 +512,13 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
                "write_reason": write_reason}
     last_progress = monotonic()
+    progress = ProgressLine(sys.stderr)
 
     def read_progress(done, total):
         nonlocal last_progress
         now = monotonic()
         if done == total or now - last_progress >= 2:
-            _progress(f"Reading back · {done * 100 // total}%")
+            progress.show("Reading back", done * 100 // total)
             last_progress = now
 
     try:
@@ -535,7 +532,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
-        _progress("Reading back the recorded session…")
+        progress.show("Reading back the recorded session…")
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),
@@ -545,6 +542,8 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason):
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else
                   "READBACK_FAILED" if isinstance(error, OSError) else "READBACK_MISMATCH")
         return {**context, "status": status, "reason": reason}
+    finally:
+        progress.finish()
     result = {**context, "status": "verified", "medium": expected["medium"], **checked}
     try:
         (plan_path.parent / IMAGE_NAME).unlink(missing_ok=True)
