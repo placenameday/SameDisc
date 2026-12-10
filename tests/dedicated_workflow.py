@@ -650,10 +650,10 @@ def test_default_burn(work):
         with (mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)),
               redirect_stderr(StringIO()) as prompt):
             accepted = confirm_write(summary)
-        output = prompt.getvalue()
-        assert ("Append to CD-R" if drive.writes else "First write to CD-R") in output
-        assert summary["selected_names"][0] in output and "Test Optical Drive" not in output and "(disk4)" not in output
-        assert "[y/N]" in output and all(label not in output for label in ("Start LBA", "Image", "SHA-256", "Plan"))
+        blank, selected, space, gap, question = prompt.getvalue().splitlines()
+        assert blank == gap == "" and selected.strip() == f"-  {summary['selected_names'][0]}"
+        assert "needed" in space and space.endswith("writable")
+        assert question.strip() == ">  Write to disc? [y/N]"
         return accepted
 
     def burn(path, expected):

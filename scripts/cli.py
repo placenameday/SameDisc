@@ -236,24 +236,24 @@ def emit(result, json_output, *, compact=False):
 
 def emit_dedicated_summary(summary, stream, *, details=False):
     ui = Terminal(stream)
-    arrow = ui.symbol("→", "->")
-    appending = bool(summary["source_session"])
-    medium = summary["medium"]
-    title = "Review append" if appending else "Review first write"
-    session = (f"{summary['source_session']} {arrow} {summary['target_session']}"
-               if summary["source_session"] else str(summary["target_session"]))
-    retained = summary.get("retained_files")
-    files = f"{summary['new_files']} added"
-    if retained is not None and appending:
-        files = f"{retained} kept, {files}"
     needed = f"{byte_size(summary['budget_blocks'] * BLOCK)} needed"
     free = byte_size(summary["free_blocks"] * BLOCK)
     if details:
+        source = summary["source_session"]
+        target = str(summary["target_session"])
+        arrow = ui.symbol("→", "->")
+        title = "Review append" if source else "Review first write"
+        session = f"{source} {arrow} {target}" if source else target
+        retained = summary.get("retained_files")
+        files = f"{summary['new_files']} added"
+        if retained is not None and source:
+            files = f"{retained} kept, {files}"
         ui.heading(title)
-        ui.rows(("Drive", f"{summary['drive']} ({summary['device']})"), ("Target", f"{medium} · {summary['disc']}"),
+        ui.rows(("Drive", f"{summary['drive']} ({summary['device']})"),
+                ("Target", f"{summary['medium']} · {summary['disc']}"),
                 ("Session", session), ("Files", files), ("Space", f"{needed} / {free} free"))
     else:
-        ui.section(f"Append to {medium}" if appending else f"First write to {medium}")
+        ui.line()
     selected = summary.get("selected_names", [])
     if selected:
         if details:
@@ -270,7 +270,6 @@ def emit_dedicated_summary(summary, stream, *, details=False):
         ui.details("Disc stays open")
     else:
         ui.details(needed, f"{free} writable", emphasize_first=True)
-        ui.details(f"Session {session}", files, "Disc stays open")
         if "(experimental)" in summary["disc"]:
             ui.status("Experimental DVD-R support", "warning")
 
