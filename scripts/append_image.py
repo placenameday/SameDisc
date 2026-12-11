@@ -40,7 +40,8 @@ def _copy_staged(source, target, expected_hash):
         raise InvalidImage(f"staged file SHA-256 mismatch for {target.name!r}")
 
 
-def _verify_append(image, start, previous, old_ranges, additions, expected, volume_id=APPEND_VOLUME_ID):
+def _verify_append(image, start, previous, old_ranges, additions, expected, volume_id=APPEND_VOLUME_ID, *,
+                   allow_joliet_self_parent=False):
     with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode) or not before.st_size or before.st_size % BLOCK:
@@ -61,7 +62,7 @@ def _verify_append(image, start, previous, old_ranges, additions, expected, volu
                 raise InvalidImage(f"short session image read at LBA {lba}")
             return block
 
-        _, iso, joliet = read_trees(read, validate, start)
+        _, iso, joliet = read_trees(read, validate, start, allow_joliet_self_parent=allow_joliet_self_parent)
         validate_names(joliet)
         primary, _ = descriptors(read, start, data_only=True)
         if primary[40:72].rstrip(b" ") != volume_id.encode("ascii"):
@@ -90,7 +91,8 @@ def verify_initial_image(image, files, volume_id):
 
 def verify_initial_files(image, additions, directories, volume_id):
     _, expected = _initial_layout(additions, directories)
-    return _verify_append(image, 0, {}, [], additions, expected, volume_id)
+    # Re-checking a saved plan must accept the exact legacy image it approved.
+    return _verify_append(image, 0, {}, [], additions, expected, volume_id, allow_joliet_self_parent=True)
 
 
 def _initial_layout(additions, directories):
@@ -120,7 +122,7 @@ def _append_layout(next_lba, previous, old_ranges, additions, directories, *, ch
 
 def verify_append_image(image, next_lba, previous, old_ranges, additions, directories):
     _, expected = _append_layout(next_lba, previous, old_ranges, additions, directories)
-    return _verify_append(image, next_lba, previous, old_ranges, additions, expected)
+    return _verify_append(image, next_lba, previous, old_ranges, additions, expected, allow_joliet_self_parent=True)
 
 
 def _unused_output(output):

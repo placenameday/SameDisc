@@ -133,7 +133,7 @@ def entry_name(identifier, joliet, is_directory):
 
 
 def tree(read, validate, descriptor, *, joliet, bias=0, max_directory_blocks=4096,
-         allow_unpadded_directories=False, reject_hidden=False):
+         allow_unpadded_directories=False, reject_hidden=False, allow_joliet_self_parent=True):
     if both(descriptor[128:132], 2) != BLOCK:
         raise UnsupportedFilesystem("unsupported logical block size")
     marker, root = record(descriptor[156:190], bias, reject_hidden=reject_hidden)
@@ -180,7 +180,7 @@ def tree(read, validate, descriptor, *, joliet, bias=0, max_directory_blocks=409
         # libisofs-generated Joliet records can point ".." at the directory itself.
         # Traversal follows the named child records; neither special record is followed.
         valid_specials = [[(b"\0", directory), (b"\1", parent)]]
-        if joliet:
+        if joliet and allow_joliet_self_parent:
             valid_specials.append([(b"\0", directory), (b"\1", directory)])
         if specials not in valid_specials:
             raise InvalidImage(f"directory at LBA {directory.lba}: inconsistent self or parent record")

@@ -6,12 +6,13 @@ from functools import lru_cache
 from hashlib import file_digest, sha256
 import os
 from pathlib import Path
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
 from iso9660 import (
     BLOCK, RAW_BLOCK, CD_DATA_PAYLOAD, InvalidImage, UnsupportedFilesystem, data_sector_reader,
-    descriptors, hash_entry, tree, verify_path_tables,
+    both, descriptors, hash_entry, record, tree, verify_path_tables,
 )
 from joliet_names import check_name, validate_names
 
@@ -33,7 +34,7 @@ def validate_range(lba, count, ranges):
         raise InvalidImage(f"extent LBA {lba}, blocks {count} is outside the allowed track ranges")
 
 
-def read_trees(read, validate, start, *, allow_unpadded_directories=False):
+def read_trees(read, validate, start, *, allow_unpadded_directories=False, allow_joliet_self_parent=True):
     iso, joliet = descriptors(read, start, data_only=True)
     if not joliet:
         raise UnsupportedFilesystem("missing Joliet descriptor")
@@ -41,7 +42,8 @@ def read_trees(read, validate, start, *, allow_unpadded_directories=False):
     iso_root, primary_entries = tree(read, validate, iso, joliet=False, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
     joliet_root, joliet_entries = tree(read, validate, supplementary, joliet=True, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
-                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
+                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True,
+                                      allow_joliet_self_parent=allow_joliet_self_parent)
     verify_path_tables(read, iso, iso_root, primary_entries, joliet=False)
     verify_path_tables(read, supplementary, joliet_root, joliet_entries, joliet=True)
     return (iso_root, joliet_root), primary_entries, joliet_entries
@@ -141,6 +143,90 @@ def _write_metadata_source(source_map, metadata, source):
                 break
 
 
+def _repair_joliet_parents(image, start):
+    """Fix libisofs self-parent records in a newly generated local session."""
+    fd = os.open(image, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r+b") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_size % BLOCK:
+            raise InvalidImage("image length is not a positive multiple of 2048 bytes")
+        end_lba = start + info.st_size // BLOCK
+        new_ranges = [(start, end_lba)]
+        addressable = [(0, end_lba)]
+        protected = set(range(start, start + 16))
+
+        def read(lba):
+            # Directory records carry absolute LBAs. The output file starts at the new session.
+            validate_range(lba, 1, new_ranges)
+            handle.seek((lba - start) * BLOCK)
+            block = handle.read(BLOCK)
+            if len(block) != BLOCK:
+                raise InvalidImage(f"short session image read at LBA {lba}")
+            return block
+
+        def protect(lba):
+            protected.add(lba)
+            return read(lba)
+
+        def validate(lba, count):
+            # Old file data can precede this session. Verification checks the actual track ranges.
+            validate_range(lba, count, addressable)
+
+        primary, joliet = descriptors(protect, start, data_only=True)
+        if len(joliet) != 1:
+            raise InvalidImage("expected exactly one Joliet descriptor in the generated image")
+        supplementary, = joliet.values()
+        iso_root, iso = tree(protect, validate, primary, joliet=False, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
+                             reject_hidden=True)
+        root, entries = tree(read, validate, supplementary, joliet=True, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
+                             reject_hidden=True)
+        for descriptor, table_root, table_entries, is_joliet in (
+            (primary, iso_root, iso, False), (supplementary, root, entries, True),
+        ):
+            verify_path_tables(protect, descriptor, table_root, table_entries, joliet=is_joliet)
+            # Reserve optional path tables too, even though the reader uses the mandatory pair.
+            blocks = (both(descriptor[132:140], 4) + BLOCK - 1) // BLOCK
+            for offset, order in ((144, "little"), (152, "big")):
+                lba = int.from_bytes(descriptor[offset:offset + 4], order)
+                if lba:
+                    validate_range(lba, blocks, new_ranges)
+                    protected.update(range(lba, lba + blocks))
+
+        directories = {"": root, **{path: entry for path, entry in entries.items() if entry.directory}}
+        extents = sorted((entry.lba, entry.lba + entry.blocks) for entry in directories.values())
+        if any(end > next_lba for (_, end), (next_lba, _) in zip(extents, extents[1:])):
+            raise InvalidImage("generated Joliet directory extents overlap")
+
+        patches = []
+        for path, directory in directories.items():
+            if not path:
+                continue
+            parent = directories[path.rpartition("/")[0]]
+            block = read(directory.lba)
+            offset = block[0]
+            marker, current = record(block[offset:offset + block[offset]], 0)
+            if marker != b"\1" or current not in (parent, directory):
+                raise InvalidImage(f"directory at LBA {directory.lba}: inconsistent parent record")
+            if current == directory:
+                # Replace only the extent and data length in their two byte orders.
+                fields = b"".join(value.to_bytes(4, order) for value in (parent.lba, parent.size)
+                                  for order in ("little", "big"))
+                patches.append((directory.lba, offset + 2, fields))
+
+        patched_lbas = sorted(lba for lba, _, _ in patches)
+        if protected.intersection(patched_lbas):
+            raise InvalidImage("Joliet parent repair overlaps other image metadata")
+        for lba, size in payload_extents(iso).keys() | payload_extents(entries).keys():
+            if size:
+                index = bisect_left(patched_lbas, lba)
+                if index < len(patched_lbas) and patched_lbas[index] < lba + (size + BLOCK - 1) // BLOCK:
+                    raise InvalidImage("Joliet parent repair overlaps a file extent")
+
+        for lba, offset, fields in patches:
+            handle.seek((lba - start) * BLOCK + offset)
+            handle.write(fields)
+
+
 def write_initial_iso(output, directory, volume_id):
     """Generate a first-session ISO9660/Joliet image from a local staging directory."""
     command = ["xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
@@ -150,6 +236,7 @@ def write_initial_iso(output, directory, volume_id):
     if result.returncode:
         raise InvalidImage(f"xorriso could not build the first-session image (exit {result.returncode})")
     output.chmod(0o600)
+    _repair_joliet_parents(output, 0)
 
 
 def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volume_id):
@@ -171,6 +258,7 @@ def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volu
                  if signal.lower().encode() in result.stderr.lower()]
         raise InvalidImage(f"xorriso failed (exit {result.returncode}); diagnostic categories: {known}")
     output.chmod(0o600)
+    _repair_joliet_parents(output, next_lba)
 
 
 def generate_image(output, private, metadata, source, next_lba, *, added_name, added_data, volume_id=APPEND_VOLUME_ID):
@@ -206,7 +294,7 @@ def verify_image(output, previous, old_ranges, start, *, added_name, added_data)
                 raise InvalidImage(f"short session image read at LBA {lba}")
             return block
 
-        roots, iso, joliet = read_trees(read, validate, start)
+        roots, iso, joliet = read_trees(read, validate, start, allow_joliet_self_parent=False)
         validate_names(joliet)
         if any(not start <= root.lba < start + blocks for root in roots):
             raise InvalidImage("session root does not lie inside the add-on")
