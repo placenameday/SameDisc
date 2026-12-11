@@ -20,10 +20,10 @@ def command(args, *, timeout=45):
 
 @contextmanager
 def mount_image(image, mount):
-    result = command(["diskutil", "image", "attach", "--readOnly", "--nobrowse", "--mountPoint",
-                      str(mount), "--plist", str(image)], timeout=IMAGE_TIMEOUT)
+    result = command(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint",
+                      str(mount), "-plist", str(image)], timeout=IMAGE_TIMEOUT)
     entity, = plistlib.loads(result)["system-entities"]
-    device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
+    device = entity["dev-entry"]
     info = plistlib.loads(command(["diskutil", "info", "-plist", device]))
     if info.get("VirtualOrPhysical") != "Virtual" or not info.get("WholeDisk"):
         raise ValueError("expected virtual whole disk")

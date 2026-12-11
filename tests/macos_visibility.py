@@ -36,8 +36,8 @@ def expose_descriptors_at_zero(image, session_start):
 
 def native_mount(image, mount):
     mount.mkdir()
-    args = ["/usr/sbin/diskutil", "image", "attach", "--plist", "--readOnly", "--nobrowse",
-            "--mountPoint", str(mount), str(image)]
+    args = ["/usr/bin/hdiutil", "attach", "-plist", "-readonly", "-nobrowse",
+            "-mountpoint", str(mount), str(image)]
     result = subprocess.run(args, capture_output=True, timeout=IMAGE_TIMEOUT)
     if result.returncode:
         print(f"{image.stem}: macOS mount refused (exit {result.returncode})", flush=True)
@@ -46,10 +46,10 @@ def native_mount(image, mount):
     device = entities[0]["dev-entry"]
     try:
         volume, = [entity for entity in entities if entity.get("mount-point") == str(mount)]
-        if volume.get("filesystem-type") != "cd9660":
+        if volume.get("volume-kind") != "cd9660":
             raise InvalidImage("native mount did not use cd9660")
         mounts = subprocess.check_output(["/sbin/mount"], text=True, timeout=15)
-        prefix = f"/dev/{volume['dev-entry']} on {mount} "
+        prefix = f"{volume['dev-entry']} on {mount} "
         if not any(line.startswith(prefix) and "read-only" in line for line in mounts.splitlines()):
             raise InvalidImage("native mount was not confirmed read-only")
         hashes = {str(path.relative_to(mount)): sha256(path.read_bytes()).hexdigest()
@@ -57,7 +57,7 @@ def native_mount(image, mount):
         print(f"{image.stem}: macOS native cd9660 mounted {len(hashes)} files", flush=True)
         return hashes
     finally:
-        subprocess.run(["/usr/bin/hdiutil", "detach", "/dev/" + device], capture_output=True,
+        subprocess.run(["/usr/bin/hdiutil", "detach", device], capture_output=True,
                        check=True, timeout=IMAGE_TIMEOUT)
 
 
@@ -78,10 +78,10 @@ def check_mounted(image, start, mount, expected):
 def check_session_mount(image, start, mount, expected, *, check=None):
     """Select the later session on a read-only, file-backed device as the current user."""
     mount.mkdir()
-    reply = subprocess.check_output(["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--noMount",
-                                     "--plist", str(image)], timeout=IMAGE_TIMEOUT)
+    reply = subprocess.run(["/usr/bin/hdiutil", "attach", "-readonly", "-nomount", "-plist", str(image)],
+                           check=True, capture_output=True, timeout=IMAGE_TIMEOUT).stdout
     entity, = plistlib.loads(reply)["system-entities"]
-    device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
+    device = entity["dev-entry"]
     info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=15))
     if info.get("VirtualOrPhysical") != "Virtual" or not info.get("WholeDisk"):
         raise InvalidImage("expected a virtual whole disk for the session mount test")
