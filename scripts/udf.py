@@ -23,6 +23,9 @@ VOLUME_SIZES = (512, 512, 512, 446, 24, 512)
 VOLUME_SEQUENCES = (32, 48)
 INTEGRITY = 64
 ANCHOR = 256
+# Only inspect a bounded, zero-filled recording tail when the usual anchor slot is blank.
+MAX_TRACK_PADDING = 1024
+ZERO_SECTOR = bytes(BLOCK)
 FILE_SET = 257
 FILE_ENTRY_HEADER = 176
 FILE_ID_HEADER = 38
@@ -143,24 +146,45 @@ def volume_label(descriptor):
     return label
 
 
-def read_udf(read_sector, start, count, ranges):
+def _trailing_anchors(read, start, end, allow_track_padding):
+    expected = end - 1 - ANCHOR
+    if not allow_track_padding or read(expected) != ZERO_SECTOR:
+        return end, (expected,)
+
+    # A drive may include padding after the last sector of the authored image.
+    # Probe ECC block ends first, then read the proposed padding sequentially.
+    # Both N and N-256 at the inferred volume end must identify this volume.
+    minimum = max(start + 2 * ANCHOR + 2, end - MAX_TRACK_PADDING)
+    aligned_end = start + (end - start - 1) // 16 * 16
+    for logical_end in range(aligned_end, minimum - 1, -16):
+        last = logical_end - 1
+        if read(last) == ZERO_SECTOR:
+            continue
+        if all(read(lba) == ZERO_SECTOR for lba in range(logical_end, end)):
+            return logical_end, (last - ANCHOR, last)
+        break
+    raise InvalidImage("No verified UDF end anchor before the DVD recording padding.")
+
+
+def read_udf(read_sector, start, count, ranges, *, allow_track_padding=True):
     """Verify and capture a UDF directory and its referenced file entries."""
     if count <= 2 * ANCHOR:
         raise UnsupportedFilesystem("The UDF session has no supported anchor layout.")
     end = start + count
     metadata = {}
+    padding = 0
     track_range = [(start, end)]
     control_ranges = [(start + 16, start + 19)]
 
     def read(lba, *, regular_file=False):
         validate_range(lba, 1, ranges if regular_file else track_range)
         if lba not in metadata:
-            if len(metadata) >= MAX_DIRECTORY_BLOCKS:
+            if len(metadata) >= MAX_DIRECTORY_BLOCKS + padding:
                 raise DirectoryLimitExceeded("The UDF directory exceeds the metadata block limit.")
             sector = read_sector(lba)
             if len(sector) != BLOCK:
                 raise InvalidImage("Short UDF sector.")
-            metadata[lba] = sector
+            metadata[lba] = ZERO_SECTOR if sector == ZERO_SECTOR else sector
         return metadata[lba]
 
     def reserve_extent(lba, length, *, minimum, maximum=MAX_DIRECTORY_BLOCKS):
@@ -174,16 +198,22 @@ def read_udf(read_sector, start, count, ranges):
 
     if tuple(read(start + i)[1:7] for i in (16, 17, 18)) != VRS:
         raise UnsupportedFilesystem("Only pure UDF 1.02 recording is supported for append.")
-    anchor_addresses = (start + ANCHOR, end - 1 - ANCHOR)
-    anchors = []
-    for lba in anchor_addresses:
-        anchor = read(lba)
-        check_tag(anchor, 2, lba, size=512)
-        anchors.append(unpack_from("<IIII", anchor, 16))
-    if anchors[0] != anchors[1]:
-        raise InvalidImage("UDF anchors disagree on volume descriptor extents.")
-    control_ranges.extend((lba, lba + 1) for lba in set(anchor_addresses))
-    main_length, main, reserve_length, reserve = anchors[0]
+    first = start + ANCHOR
+    anchor = read(first)
+    check_tag(anchor, 2, first, size=512)
+    logical_end, tail = _trailing_anchors(read, start, end, allow_track_padding)
+    padding = end - logical_end
+    end = logical_end
+    track_range = [(start, end)]
+    if first in tail:
+        raise InvalidImage("The UDF volume has no independent trailing anchor.")
+    for lba in tail:
+        copy = read(lba)
+        check_tag(copy, 2, lba, size=512)
+        if copy[16:32] != anchor[16:32]:
+            raise InvalidImage("UDF anchors disagree on volume descriptor extents.")
+    control_ranges.extend((lba, lba + 1) for lba in (first, *tail))
+    main_length, main, reserve_length, reserve = unpack_from("<IIII", anchor, 16)
     reserve_extent(main, main_length, minimum=16)
     reserve_extent(reserve, reserve_length, minimum=16)
 

@@ -46,6 +46,7 @@ class FileDVD:
         self.closed = self.damaged = self.short_read = False
         self.free_override = None
         self.raw_reads = 0
+        self.track_padding = 0
         self.write_hashes = []
         self.real_run = subprocess.run
         self.real_popen = subprocess.Popen
@@ -122,6 +123,11 @@ class FileDVD:
         image = Path(args[-1])
         self.write_hashes.append(physical.file_state(image)[1])
         self.ranges = append_image(self.disc, image, self.addresses[len(self.ranges)], self.ranges)
+        if self.track_padding:
+            start, end = self.ranges[-1]
+            self.ranges[-1] = (start, end + self.track_padding)
+            with self.disc.open("r+b") as disk:
+                disk.truncate((end + self.track_padding) * BLOCK)
         # Exercise readback after macOS replaces the IOMedia registration on remount.
         self.insertion += 1
         output = "print('Writing track 1 ... [***  ] 37%\\rVerifying...')"

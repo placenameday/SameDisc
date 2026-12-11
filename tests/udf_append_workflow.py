@@ -11,7 +11,7 @@ from unittest import mock
 from dedicated_workflow import run_inline
 from dvd_r_workflow import FileDVD, changed_bytes, run_cli
 from dvd_udf_visibility_probe import mount_image
-from iso9660 import BLOCK, hash_entry
+from iso9660 import BLOCK, InvalidImage, hash_entry
 from offline_sessions import append_image, reader
 from sessions import make_source
 from udf import ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, VOLUME_TAGS, check_tag, read_udf, u16, u32, write_tag
@@ -45,6 +45,46 @@ def assert_tree(read, start, count, ranges, expected):
     assert files.keys() == expected.keys()
     assert all(hash_entry(read, entry) == sha256(expected[path]).hexdigest() for path, entry in files.items())
     return files
+
+
+def check_recording_tail(work):
+    source = independent_source(work).read_bytes()
+    blocks = len(source) // BLOCK
+    last = blocks - 1
+    zero = bytes(BLOCK)
+
+    def inspect(padding, replacements=None, *, strict=False):
+        changes = replacements or {}
+        def sector(lba):
+            assert 0 <= lba < blocks + padding
+            if lba in changes:
+                return changes[lba]
+            return source[lba * BLOCK:(lba + 1) * BLOCK] if lba < blocks else zero
+        return read_udf(sector, 0, blocks + padding, [(0, blocks + padding)], allow_track_padding=not strict)
+
+    normal = inspect(0, strict=True)
+    for padding in (1, 16, 255, 256, 257, 272, 276, 1024):
+        assert inspect(padding).entries == normal.entries
+
+    final = bytearray(source[last * BLOCK:])
+    final[20] ^= 1
+    wrong_extents = bytearray(final)
+    write_tag(wrong_extents, 2, last, 512)
+    for padding, changes, strict in (
+        (1025, {}, False),
+        (272, {}, True),
+        (272, {last: bytes(final)}, False),
+        (272, {last: bytes(wrong_extents)}, False),
+        (272, {last - ANCHOR: zero}, False),
+        (272, {blocks + 5: b"unexpected".ljust(BLOCK, b"\0")}, False),
+        (272, {last: source[ANCHOR * BLOCK:(ANCHOR + 1) * BLOCK]}, False),
+    ):
+        try:
+            inspect(padding, changes, strict=strict)
+        except InvalidImage:
+            continue
+        raise AssertionError("Invalid UDF recording tail accepted")
+    print("PASS bounded recording padding, strict image checks, tag locations, CRCs and matching anchor copies")
 
 
 def nero_layout(drive):
@@ -165,9 +205,10 @@ def check_native_mount(work, drive, expected):
     print("PASS with earlier recognition descriptors suppressed in the virtual test only, macOS read the full latest tree")
 
 
-def run(work, *, nero=False, native_mount=False):
+def run(work, *, nero=False, native_mount=False, track_padding=0):
     first = independent_source(work)
     drive = FileDVD(work)
+    drive.track_padding = track_padding
     drive.addresses = [0, 3072, 6144, 9216]
     drive.medium = "DVD+R"
     drive.status_label = "DVD+RW"
@@ -244,11 +285,20 @@ def run(work, *, nero=False, native_mount=False):
         print("PASS append from Nero layout with relocated descriptors, a prior file entry and a long allocation descriptor")
     if native_mount:
         check_native_mount(work, drive, expected_data[-1])
+    if track_padding:
+        print(f"PASS immediate and historical readback and next append with {track_padding} drive padding blocks")
 
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="samedisc-udf-append-test-") as directory:
+        work = Path(directory) / "recording-tail"
+        work.mkdir()
+        check_recording_tail(work)
         for label in ("samedisc", "nero"):
             work = Path(directory) / label
             work.mkdir()
             run(work, nero=label == "nero", native_mount=True)
+        for padding in (256, 257, 272, 276):
+            work = Path(directory) / f"padding-{padding}"
+            work.mkdir()
+            run(work, track_padding=padding)

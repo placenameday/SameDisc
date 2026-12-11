@@ -36,7 +36,7 @@ def verify_udf_append(image, start, previous, old_ranges, additions, directories
         count = before.st_size // BLOCK
         read = _block_reader(handle, start, count)
         new_range = [(start, start + count)]
-        udf = read_udf(read, start, count, [*old_ranges, *new_range])
+        udf = read_udf(read, start, count, [*old_ranges, *new_range], allow_track_padding=False)
         if udf.volume_label != expected_volume:
             raise InvalidImage("The new UDF volume label differs from the source.")
         current = udf.entries
