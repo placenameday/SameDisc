@@ -9,17 +9,18 @@ from dedicated_cd import ReadbackError, data_source_track, prepare_source
 from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem
 from joliet_names import JolietNameError
 from session_image import UnsupportedRockRidge, capture_session_metadata
+from udf import MEDIA as UDF_MEDIA, is_udf_metadata
 
 
-def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
+def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False, medium=None):
     if source.damaged:
         return {"reason": "DAMAGED_TRACK", "message": "The drive reports this session's track as damaged."}
     if source.mode not in MODE_NAMES or (block_bytes == BLOCK and source.mode != 1):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses an unsupported track format."}
     try:
-        _, entries, _ = capture_session_metadata(
+        metadata, entries, _ = capture_session_metadata(
             tracks, lambda lba: read_sector(fd, lba, block_bytes), source_session=source.session,
-            expected_files=None, added_name=None, block_bytes=block_bytes,
+            expected_files=None, added_name=None, block_bytes=block_bytes, allow_udf=medium in UDF_MEDIA,
         )
     except OSError:
         return {"reason": "DISC_READ_FAILED", "message": "The drive could not read this session's directory sectors."}
@@ -30,10 +31,10 @@ def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
     except (UnsupportedFilesystem, JolietNameError):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses directory features outside the supported format."}
     except InvalidImage:
-        return {"reason": "DIRECTORY_UNVERIFIED", "message": "The ISO9660/Joliet directory could not be verified."}
+        return {"reason": "DIRECTORY_UNVERIFIED", "message": "The data directory could not be verified."}
     result = {"reason": None, "files": sum(not entry.directory for entry in entries.values()),
               "source_format": "DVD 2048-byte sectors" if block_bytes == BLOCK else MODE_NAMES[source.mode],
-              "filesystems": ["ISO9660", "Joliet"]}
+              "filesystems": ["UDF"] if is_udf_metadata(metadata, source.start) else ["ISO9660", "Joliet"]}
     if include_paths:
         result["directory_listing"] = sorted((path, entry.directory, entry.size) for path, entry in entries.items())
     return result
@@ -78,7 +79,7 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
                 raise DiscStatusError("DEVICE_UNAVAILABLE", "Expected a raw optical device.")
             if observe() != snapshot:
                 raise DiscStatusError("DISC_CHANGED", "The disc changed before inspection.")
-            probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"],
+            probes = [{"session": source.session, **_probe_session(tracks, source, fd, media["reported_block_bytes"], medium=media["medium"],
                                                                   include_paths=include_paths and source == recorded[-1])}
                       for source in selected]
     except OSError:

@@ -48,7 +48,8 @@ def payload_extents(entries):
                    for entry in entries.values() if not entry.directory)
 
 
-def capture_session_metadata(tracks, read_raw, *, source_session, expected_files, added_name, block_bytes=RAW_BLOCK):
+def capture_session_metadata(tracks, read_raw, *, source_session, expected_files, added_name,
+                             block_bytes=RAW_BLOCK, allow_udf=False):
     recorded = [track for track in tracks if not track.blank and not track.damaged]
     modes = {1} if block_bytes == BLOCK else CD_DATA_PAYLOAD
     candidates = [track for track in recorded if track.session == source_session]
@@ -71,6 +72,16 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
         return metadata[lba]
 
     if block_bytes == BLOCK:
+        if allow_udf:
+            from udf import has_udf, read_udf
+
+            if has_udf(read(source.start + 16)):
+                udf = read_udf(read_payload, source.start, source.blocks, old_ranges)
+                if expected_files is not None and sum(not entry.directory for entry in udf.entries.values()) != expected_files:
+                    raise InvalidImage("Unexpected number of files in the UDF session.")
+                if added_name is not None:
+                    validate_names([*udf.entries, added_name])
+                return udf.metadata, udf.entries, old_ranges
         # A UDF bridge puts its extended recognition area alongside the ISO descriptors.
         limit = min(source.start + 49, source.start + source.blocks)
         for lba in range(source.start + 16, limit):

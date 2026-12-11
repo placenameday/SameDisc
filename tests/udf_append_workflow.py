@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Exercise UDF continuation with an independent source and file-backed DVD+R."""
+
+from hashlib import sha256
+from pathlib import Path
+from struct import pack_into
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from dedicated_workflow import run_inline
+from dvd_r_workflow import FileDVD, run_cli
+from dvd_udf_visibility_probe import mount_image
+from iso9660 import BLOCK, hash_entry
+from offline_sessions import append_image, reader
+from sessions import make_source
+from udf import ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, VOLUME_TAGS, check_tag, read_udf, u16, u32, write_tag
+
+
+ORIGINALS = {"原有/正文.txt": b"Original file with payload.\n", "原有/空白.txt": b"", "plain.txt": b"Plain contents.\n"}
+ADDITIONS = {f"第二段/中文测试文件 {i:02}.txt": f"Fixture body {i:02}.\n".encode() for i in range(50)}
+ADDITIONS.update({"文" * 60 + ".txt": b"Full length Chinese name\n", "第二段/新空白.txt": b""})
+
+
+def independent_source(work):
+    paths = work / "source"
+    make_source(paths, ORIGINALS)
+    image = work / "first.iso"
+    subprocess.run(["mkisofs", "-quiet", "-udf", "-J", "-input-charset", "UTF-8", "-V", "UDF_TEST",
+                    "-o", str(image), str(paths)], check=True, capture_output=True)
+    data = bytearray(image.read_bytes())
+    assert [data[i*BLOCK+1:i*BLOCK+6] for i in (19, 20, 21)] == [b"BEA01", b"NSR02", b"TEA01"]
+    data[16 * BLOCK:22 * BLOCK] = data[19 * BLOCK:22 * BLOCK] + bytes(3 * BLOCK)
+    for index in range(len(data) // BLOCK, 640):
+        anchor = data[ANCHOR * BLOCK:(ANCHOR + 1) * BLOCK]
+        write_tag(anchor, 2, index, 512)
+        data.extend(anchor)
+    image.write_bytes(data)
+    return image
+
+
+def assert_tree(read, start, count, ranges, expected):
+    tree = read_udf(read, start, count, ranges).entries
+    files = {path: entry for path, entry in tree.items() if not entry.directory}
+    assert files.keys() == expected.keys()
+    assert all(hash_entry(read, entry) == sha256(expected[path]).hexdigest() for path, entry in files.items())
+    return files
+
+
+def nero_layout(drive):
+    """Rearrange a synthetic second session like E99, without personal files."""
+    (first, first_end), (start, end) = drive.ranges
+    with reader(drive.disc, drive.ranges) as (read, _):
+        older = read_udf(read, first, first_end - first, drive.ranges[:1])
+        current = read_udf(read, start, end - start, drive.ranges)
+        data = bytearray(b"".join(read(lba) for lba in range(start, end)))
+    base = current.partition
+
+    def sector(lba):
+        offset = (lba - start) * BLOCK
+        return memoryview(data)[offset:offset + BLOCK]
+
+    new_reserve = end - 32
+    for address in range(start + ANCHOR, end):
+        anchor = sector(address)
+        if u16(anchor, 0) == 2 and u32(anchor, 12) == address:
+            pack_into("<I", anchor, 28, new_reserve)
+            write_tag(anchor, 2, address, 512)
+    for address in range(new_reserve, new_reserve + 16):
+        sector(address)[:] = bytes(BLOCK)
+    for index, kind in enumerate(VOLUME_TAGS):
+        main_lba = current.volume_sequence + index
+        main = sector(main_lba)
+        size = check_tag(main, kind, main_lba)
+        if kind == 5:
+            main[24] = 0  # Nero's partition contents entity ID is unprotected.
+        if kind == 6:
+            pack_into("<I", main, 248, BLOCK)
+            pack_into("<I", main, 436, start + 128)
+        write_tag(main, kind, main_lba, size)
+        backup = sector(new_reserve + index)
+        backup[:] = main
+        write_tag(backup, kind, new_reserve + index, size)
+        sector(start + 48 + index)[:] = bytes(BLOCK)
+    for index, kind in enumerate((9, 8)):
+        prior = current.integrity_lba + index
+        relocated = start + 128 + index
+        size = check_tag(sector(prior), kind, prior)
+        sector(relocated)[:] = sector(prior)
+        write_tag(sector(relocated), kind, relocated, size)
+        sector(prior)[:] = bytes(BLOCK)
+
+    fileset = sector(current.fileset_lba)
+    root = u32(fileset, 404)
+    pack_into("<I", fileset, 404, root - 1)
+    write_tag(fileset, 256, current.fileset_lba - base, 512)
+    root_entry = sector(base + root - 1)
+    root_entry[:] = sector(base + root)
+    if u32(root_entry, 168):
+        write_tag(root_entry[FILE_ENTRY_HEADER:], 262, root - 1, 24)
+    write_tag(root_entry, 261, root - 1, u16(root_entry, 10) + 16)
+    sector(base + root)[:] = bytes(BLOCK)
+
+    # Nero rewrites the directory FIDs, but can reuse an earlier regular file's ICB.
+    old_file_icb = u32(older.file_entries["plain.txt"], 12)
+    new_file_icb = u32(current.file_entries["plain.txt"], 12)
+    for entry in current.file_entries.values():
+        if entry[27] != 4:
+            continue
+        original = current.metadata[base + u32(entry, 12)]
+        lba = base + u32(original, len(entry) + 4)
+        offset = (lba - start) * BLOCK
+        directory = memoryview(data)[offset:offset + u32(entry, 56)]
+        i = 0
+        while i < len(directory):
+            record = directory[i:]
+            size = (FILE_ID_HEADER + record[19] + 3) & ~3
+            location = u32(record, 24)
+            if location == root or location == new_file_icb:
+                pack_into("<I", record, 24, root - 1 if location == root else old_file_icb)
+                write_tag(record, 257, lba - base + i // BLOCK, size)
+            i += size
+    sector(base + new_file_icb)[:] = bytes(BLOCK)
+
+    # Use a long allocation descriptor for a newly written file in the same partition.
+    name = next(iter(ADDITIONS))
+    header = current.file_entries[name]
+    location = u32(header, 12)
+    block = sector(base + location)
+    assert u32(block, 172) == 8
+    pack_into("<H", block, 34, u16(block, 34) | 1)
+    pack_into("<I", block, 172, 16)
+    write_tag(block, 261, location, len(header) + 16)
+    with drive.disc.open("r+b") as handle:
+        handle.seek(start * BLOCK)
+        handle.write(data)
+    with reader(drive.disc, drive.ranges) as (read, _):
+        tree = read_udf(read, start, end - start, drive.ranges)
+        assert tree.entries == current.entries and u32(tree.file_entries["plain.txt"], 12) == old_file_icb
+
+
+def check_native_mount(work, drive, expected):
+    mount = work / "mount"
+    mount.mkdir()
+
+    def mounted_files():
+        with mount_image(drive.disc, mount) as info:
+            assert info.get("FilesystemType") == "udf"
+            return {path.relative_to(mount).as_posix(): path.read_bytes() for path in mount.rglob("*") if path.is_file()}
+
+    visible = mounted_files()
+    if visible == expected:
+        print("PASS macOS automatically selected the last UDF session of the synthetic disk")
+        return
+    assert visible == ORIGINALS or visible == ORIGINALS | ADDITIONS
+    print("macOS auto-selected an earlier UDF session on the synthetic disk")
+    with drive.disc.open("r+b") as handle:
+        for start, end in drive.ranges[:-1]:
+            for address in (start + 16, start + 17, start + 18, start + ANCHOR, end - 1 - ANCHOR):
+                handle.seek(address * BLOCK)
+                handle.write(bytes(BLOCK))
+    assert mounted_files() == expected
+    print("PASS with earlier recognition descriptors suppressed in the virtual test only, macOS read the full latest tree")
+
+
+def run(work, *, nero=False):
+    first = independent_source(work)
+    drive = FileDVD(work)
+    drive.addresses = [0, 3072, 6144, 9216]
+    drive.medium = "DVD+R"
+    drive.status_label = "DVD+RW"
+    drive.profile = 27
+    drive.ranges = append_image(drive.disc, first, 0, [])
+    selected = work / "selected"
+    make_source(selected, ADDITIONS)
+    (selected / "保留的空目录").mkdir()
+    final_file = work / "最后文件.txt"
+    final_file.write_bytes(b"Third UDF session.\n")
+    paths = sorted(selected.iterdir())
+    approve = mock.Mock(return_value=True)
+
+    with (mock.patch("dedicated_cd.SESSIONS", (ORIGINALS,)),
+          mock.patch("write_worker.run_confirmed", side_effect=run_inline),
+          mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("os.open", side_effect=drive.open),
+          mock.patch("stat.S_ISCHR", return_value=True),
+          mock.patch("subprocess.run", side_effect=drive.run),
+          mock.patch("subprocess.Popen", side_effect=drive.popen),
+          mock.patch("subprocess.check_output", return_value=b"1 vendor Test Optical RR02 USB Unsupported\n"),
+          mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
+          mock.patch("cli.confirm_write", approve)):
+        report = run_cli("inspect")
+        assert report["appendable"] and report["filesystems"] == ["UDF"]
+        plan = run_cli("plan", "--test-disc", *paths)
+        assert plan["filesystem"] == "UDF" and plan["retained_files"] == len(ORIGINALS)
+        approve.assert_not_called()
+        assert not drive.write_hashes
+        ready = Path(plan["plan_path"])
+        result = run_cli("append", "--plan", ready)
+        assert result["status"] == "verified" and result["session"] == 2
+        assert result["image_sha256"] == plan["image_sha256"]
+        if nero:
+            nero_layout(drive)
+            assert run_cli("inspect")["appendable"]
+        result = run_cli(final_file)
+        assert result["status"] == "verified" and result["session"] == 3
+        assert run_cli("verify", "--plan", result["plan_path"])["session"] == 3
+        if not nero:
+            assert run_cli("verify", "--plan", ready)["session"] == 2
+        assert approve.call_count == len(drive.write_hashes) == 2
+        assert [row["filesystems"] for row in run_cli("inspect", "--history")["history"]] == [["UDF"]] * 3
+
+        start, end = drive.ranges[-1]
+        with drive.disc.open("r+b") as handle:
+            anchor = (end - 1 - ANCHOR) * BLOCK
+            handle.seek(anchor)
+            byte = handle.read(1)
+            handle.seek(anchor)
+            handle.write(bytes([byte[0] ^ 0x80]))
+        assert not run_cli("inspect", reason="DIRECTORY_UNVERIFIED")["appendable"]
+        assert len(drive.write_hashes) == 2
+        with drive.disc.open("r+b") as handle:
+            handle.seek(anchor)
+            handle.write(byte)
+
+    first_files = {}
+    expected_data = (ORIGINALS, ORIGINALS | ADDITIONS,
+                     ORIGINALS | ADDITIONS | {final_file.name: final_file.read_bytes()})
+    for index, (start, end) in enumerate(drive.ranges):
+        with reader(drive.disc, drive.ranges) as (read, _):
+            files = assert_tree(read, start, end-start, drive.ranges[:index+1], expected_data[index])
+            assert {path: files[path] for path in first_files} == first_files
+            first_files = files
+    with reader(drive.disc, drive.ranges) as (read, _):
+        tree = read_udf(read, start, end-start, drive.ranges)
+        assert tree.entries["保留的空目录"].directory
+    print("PASS two UDF appends, original file addresses, exact hashes, long Chinese names, empty data and damaged anchor gate")
+    if nero:
+        print("PASS append from Nero layout with relocated descriptors, a prior file entry and a long allocation descriptor")
+    check_native_mount(work, drive, expected_data[-1])
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="samedisc-udf-append-test-") as directory:
+        for label in ("samedisc", "nero"):
+            work = Path(directory) / label
+            work.mkdir()
+            run(work, nero=label == "nero")

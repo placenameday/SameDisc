@@ -34,6 +34,8 @@ from progress_eta import ReadbackProgress
 from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
 from terminal_ui import ProgressLine
+from udf import is_udf_metadata, volume_label
+from udf_append import build_udf_append, verify_udf_append
 
 
 IMAGE_NAME = "session.iso"
@@ -120,7 +122,7 @@ def _summary(plan_path, plan):
     label = labels[kind]
     if disc["medium"] in DVD_CAPACITIES:
         label += " (experimental)"
-    return {"status": "ready", "plan_path": str(plan_path), "plan_id": plan["plan_id"],
+    result = {"status": "ready", "plan_path": str(plan_path), "plan_id": plan["plan_id"],
             "drive": disc["drive"]["model"], "device": disc["device"], "medium": disc["medium"],
             "disc": label,
             "source_session": disc["session"],
@@ -129,7 +131,10 @@ def _summary(plan_path, plan):
             "image_blocks": plan["image_blocks"], "image_sha256": plan["image_sha256"],
             "new_files": len(SESSIONS[0]) if kind == FIRST_PLAN_KIND else len(plan["files"]),
             "retained_files": plan.get("retained_files", 0 if kind in FIRST_KINDS else None),
-            "keep_open": True, "volume_label": FIRST_VOLUME_ID if kind == FIRST_PLAN_KIND else APPEND_VOLUME_ID}
+            "keep_open": True, "volume_label": plan.get("volume_label", FIRST_VOLUME_ID if kind == FIRST_PLAN_KIND else APPEND_VOLUME_ID)}
+    if "filesystem" in plan:
+        result["filesystem"] = plan["filesystem"]
+    return result
 
 
 def _application_root():
@@ -172,8 +177,16 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
-        blocks, digest = build_append_image(image, metadata, source, disc["next_lba"], previous, ranges,
-                                            _inputs(files), set(directories))
+        is_udf = is_udf_metadata(metadata, source.start)
+        if is_udf:
+            def check_capacity(count):
+                ensure_space(_with_session_overhead(count, source, disc["next_lba"], medium), disc["free_blocks"])
+
+            blocks, digest = build_udf_append(image, metadata, source, disc["next_lba"], previous, ranges,
+                                              _inputs(files), set(directories), check_capacity=check_capacity)
+        else:
+            blocks, digest = build_append_image(image, metadata, source, disc["next_lba"], previous, ranges,
+                                                _inputs(files), set(directories))
         budget = _budget(image, blocks, source, disc)
         _require_same_disc(disc)
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
@@ -183,6 +196,8 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
         if medium in DVD_CAPACITIES:
             plan["source_metadata_sha256"] = metadata_digest(metadata)
+        if is_udf:
+            plan.update(filesystem="UDF", volume_label=volume_label(metadata[source.start + 35]))
         plan["plan_id"] = plan_digest(plan)
         plan_path = workspace / "ready.json"
         write_plan(plan_path, plan, durable=True)
@@ -303,6 +318,10 @@ def _load_ready(path):
             raise CliError("INVALID_PLAN", "The DVD plan has no verified source directory digest.")
     elif source_digest is not None:
         raise CliError("INVALID_PLAN", "This plan cannot specify a DVD source directory digest.")
+    if "filesystem" in plan or "volume_label" in plan:
+        if (plan.get("filesystem") != "UDF" or medium != "DVD+R" or plan["kind"] != PLAN_KIND
+                or not isinstance(plan.get("volume_label"), str) or not plan["volume_label"].isprintable()):
+            raise CliError("INVALID_PLAN", "Use a verified UDF DVD+R append plan.")
     if plan["kind"] != FIRST_PLAN_KIND and (not plan["inputs"] or not (plan["files"] or plan["directories"])):
         raise CliError("INVALID_PLAN", "The plan contains no selected files or directories.")
     return plan
@@ -324,6 +343,8 @@ def _check_ready(plan_path, plan):
             raise CliError("DISC_CHANGED", "The original directory count changed after planning.")
         if disc["medium"] in DVD_CAPACITIES and metadata_digest(metadata) != plan["source_metadata_sha256"]:
             raise CliError("DISC_CHANGED", "The source DVD directory changed after planning.")
+        if is_udf_metadata(metadata, source.start) != (plan.get("filesystem") == "UDF"):
+            raise CliError("DISC_CHANGED", "The source filesystem does not match the append plan.")
     if plan["kind"] == FIRST_PLAN_KIND:
         verified = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
     else:
@@ -335,6 +356,11 @@ def _check_ready(plan_path, plan):
             raise CliError("INPUT_CHANGED", "The selected inputs changed after verification.")
         if source is None:
             verified = verify_initial_files(image, _inputs(files), set(directories), APPEND_VOLUME_ID)
+        elif plan.get("filesystem") == "UDF":
+            if plan["volume_label"] != volume_label(metadata[source.start + 35]):
+                raise CliError("PLAN_CHANGED", "The approved UDF volume label differs from the source.")
+            verified = verify_udf_append(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories),
+                                         expected_volume=plan["volume_label"])
         else:
             verified = verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories))
     if verified != expected:
@@ -650,7 +676,7 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress, hi
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),
                                  progress=read_progress, checking_directory=lambda: progress.show("Checking the directory"),
-                                 historical=historical)
+                                 historical=historical, filesystem=plan.get("filesystem"))
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else

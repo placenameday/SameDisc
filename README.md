@@ -49,13 +49,19 @@ samedisc plan '/路径/会议 资料.pdf'
 
 单层 DVD+R 已通过专用盘首刻和续刻实测。保有原始 A 组测试文件的盘可用日常入口续刻，确认时会显示实验提示。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
 
-如果 Finder 显示的是 DVD 上较早的会话，运行 `samedisc open`。SameDisc 核对最新目录，以当前用户身份只读挂载，再用 Finder 打开。只有 macOS 明确要求更高权限时才会提示输入管理员密码。若 Mac 已锁屏或有文件正在使用，解锁并关闭占用的文件后再试。重新插盘后可再次运行这条命令。
+如果 Finder 显示的是 ISO9660/Joliet DVD 上较早的会话，运行 `samedisc open`。SameDisc 核对最新目录，以当前用户身份只读挂载，再用 Finder 打开。只有 macOS 明确要求更高权限时才会提示输入管理员密码。若 Mac 已锁屏或有文件正在使用，解锁并关闭占用的文件后再试。重新插盘后可再次运行这条命令。
 
 分步测试时，可以先只准备第 1 段计划。
 
 ```sh
 ./samedisc plan --blank-test-disc
 ```
+
+### 从 UDF 继续追加
+
+开发版可在仍然开放的单层 DVD+R 专用测试盘上，从已验证的 UDF 1.02 目录继续追加。它核对原始 A 组内容，保留已有文件的光盘地址，只生成新目录和这次选中的文件。可用 `samedisc inspect --history` 查看文件系统，用 `samedisc plan --test-disc 文件路径` 只准备区段，用 `samedisc append --plan PLAN_PATH` 确认写入并读回。
+
+当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、虚拟分区和其他版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 导入 Nero 写入的会话并生成下一段镜像已通过只读实盘预检，实体写入及纯 UDF 首刻后的续刻待验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
 
 ## 专用 CD-R 验收
 
@@ -111,6 +117,7 @@ python3 tests/preview_boundaries.py
 python3 tests/dedicated_workflow.py
 python3 tests/dvd_r_workflow.py
 python3 tests/macos_visibility.py
+python3 tests/udf_append_workflow.py
 ```
 
 这些测试覆盖 CD Mode 1、XA Form 1、DVD 2048 字节扇区、中文名、混合区段、计划校验、盘满和短读。CD-R 和 DVD-R 的物理写入流程都可以用文件模拟。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。

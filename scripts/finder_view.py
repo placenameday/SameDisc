@@ -11,6 +11,7 @@ from cd_device import DVD_CAPACITIES, DiscStatusError, current_disc, disk_info
 from cli_plan import CliError
 from dedicated_cd import _capture, _read_track
 from physical import _application_root, _drive_lock
+from udf import is_udf_metadata
 
 
 def _same_disc(expected):
@@ -97,14 +98,18 @@ def open_latest_dvd():
         if source is None:
             raise CliError("BLANK_DISC", "The DVD has no recorded session to open.")
         with _read_track(snapshot, source, source.blocks) as read:
-            _, entries, _ = _capture(media, tracks, source.session, read)
+            metadata, entries, _ = _capture(media, tracks, source.session, read)
         node = media["whole_disk"]
         device = "/dev/" + node
-        existing = disk_info(node).get("MountPoint")
+        info = disk_info(node)
+        existing = info.get("MountPoint")
         root = _application_root()
         prefix = f"DVD {node} session {source.session} LBA {source.start} "
         mount = Path(existing) if existing else None
-        known_session = mount and (source.start == 0 or (mount.parent == root and mount.name.startswith(prefix)))
+        udf = is_udf_metadata(metadata, source.start)
+        if udf and not (info.get("FilesystemType") == "udf" and mount and _verified_mount(mount, entries)):
+            raise CliError("MOUNT_MISMATCH", "Finder has not mounted the latest UDF directory.")
+        known_session = mount and (udf or source.start == 0 or (mount.parent == root and mount.name.startswith(prefix)))
         if not (known_session and _verified_mount(mount, entries)):
             mount = Path(mkdtemp(prefix=prefix, dir=root))
             try:

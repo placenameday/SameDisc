@@ -57,7 +57,7 @@ HINTS = {
     "DISC_ID_UNAVAILABLE": "Check the optical drive connection and run inspect again.",
     "DIRECTORY_UNVERIFIED": "Run inspect --history to check whether an earlier directory can be read.",
     "DISC_READ_FAILED": "Check the drive connection. Run inspect --history to check for readable earlier directories.",
-    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc within the supported format.",
+    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc or a compatible UDF DVD+R test disc.",
     "DISC_CHANGED": "Return the original disc for readback, or inspect the current disc and create a new plan before writing.",
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
@@ -81,7 +81,7 @@ def arguments():
     subparsers = parser.add_subparsers(dest="command", required=True)
     burn = subparsers.add_parser("burn", help="Write the selected files (the default when given paths)")
     burn.add_argument("paths", nargs="+", metavar="PATH")
-    inspect = subparsers.add_parser("inspect", help="Check an inserted CD-R, DVD-R, or synthetic source")
+    inspect = subparsers.add_parser("inspect", help="Check an inserted CD, DVD, or synthetic source")
     inspect_modes = inspect.add_mutually_exclusive_group()
     inspect_modes.add_argument("--fixture", choices=FIXTURES, help="Use a synthetic source instead of the optical drive")
     inspect_modes.add_argument("--history", action="store_true", help="Check directories in earlier recorded sessions")

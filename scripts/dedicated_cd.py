@@ -13,6 +13,7 @@ from check_cd01 import SESSIONS, initial_track
 from iso9660 import CD_DATA_PAYLOAD, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem, data_sector_reader, hash_entry
 from joliet_names import JolietNameError
 from session_image import UnsupportedRockRidge, capture_session_metadata, validate_range
+from udf import MEDIA as UDF_MEDIA, is_udf_metadata
 
 
 class ReadbackError(InvalidImage):
@@ -77,6 +78,12 @@ def _require_same_snapshot(snapshot):
 @contextmanager
 def _read_track(snapshot, track, blocks):
     ranges = [(track.start, track.start + blocks)]
+    if snapshot[0].get("medium") in UDF_MEDIA:
+        # Nero can leave file entries in older recorded UDF sessions.
+        ranges.extend((earlier.start, earlier.start + earlier.blocks) for earlier in snapshot[1]
+                      if (not earlier.blank and not earlier.damaged and earlier.mode == 1
+                          and earlier.session < track.session
+                          and 0 <= earlier.start < earlier.start + earlier.blocks <= track.start))
     device = "/dev/r" + snapshot[0]["whole_disk"]
     block_bytes = snapshot[0]["reported_block_bytes"]
     try:
@@ -139,7 +146,8 @@ def prepare_data_source(snapshot):
 def _capture(status, tracks, session, read_raw):
     try:
         return capture_session_metadata(tracks, read_raw, source_session=session, expected_files=None,
-                                        added_name=None, block_bytes=status["reported_block_bytes"])
+                                        added_name=None, block_bytes=status["reported_block_bytes"],
+                                        allow_udf=status.get("medium") in UDF_MEDIA)
     except DirectoryLimitExceeded as error:
         raise DiscStatusError(error.reason, str(error)) from None
     except UnsupportedRockRidge as error:
@@ -147,7 +155,7 @@ def _capture(status, tracks, session, read_raw):
     except (UnsupportedFilesystem, JolietNameError):
         raise DiscStatusError("UNSUPPORTED_FORMAT", "The session has unsupported directory features.") from None
     except InvalidImage:
-        raise DiscStatusError("DIRECTORY_UNVERIFIED", "The session's ISO9660/Joliet directory could not be verified.") from None
+        raise DiscStatusError("DIRECTORY_UNVERIFIED", "The session's data directory could not be verified.") from None
 
 
 def _verify_session_a(snapshot, source):
@@ -208,7 +216,8 @@ def readback_tracks(snapshot, expected_binding, *, historical=False):
 
 
 def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, check_fixture=True,
-                   source_metadata_sha256=None, progress=None, checking_directory=None, historical=False):
+                   source_metadata_sha256=None, progress=None, checking_directory=None, historical=False,
+                   filesystem=None):
     """Verify the planned session and its preceding tracks."""
     if (type(image_blocks) is not int or image_blocks < 19 or not isinstance(image_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", image_sha256)):
@@ -246,7 +255,8 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, ch
             raise ReadbackError("READBACK_MISMATCH", "The previous DVD session directory differs from the approved source.")
 
     digest = sha256()
-    with _read_track(snapshot, target, image_blocks) as read_raw:
+    limit = target.blocks if filesystem == "UDF" else image_blocks
+    with _read_track(snapshot, target, limit) as read_raw:
         read = data_sector_reader(read_raw, target.mode, status["reported_block_bytes"])
         interval = max(1, min(image_blocks // 100, 4096))
         for done, lba in enumerate(range(target.start, target.start + image_blocks), 1):
@@ -257,7 +267,9 @@ def verify_written(snapshot, expected_binding, image_blocks, image_sha256, *, ch
             raise ReadbackError("READBACK_MISMATCH", "The recorded session differs from the approved image SHA-256.")
         if checking_directory is not None:
             checking_directory()
-        _, entries, _ = _capture(status, [*previous, replace(target, blocks=image_blocks)], target.session, read_raw)
+        metadata, entries, _ = _capture(status, [*previous, replace(target, blocks=limit)], target.session, read_raw)
+        if is_udf_metadata(metadata, target.start) != (filesystem == "UDF"):
+            raise ReadbackError("READBACK_MISMATCH", "The recorded session does not match the approved filesystem.")
 
     if check_fixture:
         _verify_session_a(snapshot, previous[0] if previous else target)

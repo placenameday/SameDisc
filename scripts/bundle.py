@@ -25,6 +25,8 @@ MODULES = (
     "scripts/progress_eta.py",
     "scripts/session_image.py",
     "scripts/terminal_ui.py",
+    "scripts/udf.py",
+    "scripts/udf_append.py",
     "scripts/write_worker.py",
     "fixtures/fixture_disc.py",
     "fixtures/sessions.py",
