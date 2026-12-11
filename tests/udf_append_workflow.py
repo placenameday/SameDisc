@@ -105,6 +105,7 @@ def check_recording_tail(work):
     for padding, changes, strict in (
         (1025, {}, False),
         (272, {}, True),
+        (0, {last: zero}, True),
         (272, {last: bytes(final)}, False),
         (272, {last: bytes(wrong_extents)}, False),
         (272, {last - ANCHOR: zero}, False),

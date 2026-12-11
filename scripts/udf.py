@@ -172,7 +172,10 @@ def volume_label(descriptor):
 
 def _trailing_anchors(read, start, end, allow_track_padding):
     expected = end - 1 - ANCHOR
-    if not allow_track_padding or read(expected) != ZERO_SECTOR:
+    if not allow_track_padding:
+        # SameDisc writes both trailing anchors into every new session image.
+        return end, (expected, end - 1)
+    if read(expected) != ZERO_SECTOR:
         return end, (expected,)
 
     # A drive may include padding after the last sector of the authored image.
