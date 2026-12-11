@@ -16,6 +16,10 @@ from offline_sessions import (
 from check_cd01 import verify_fixture
 
 
+# Disk Arbitration can queue image attach/detach requests for over 30 seconds.
+IMAGE_TIMEOUT = 120
+
+
 def expose_descriptors_at_zero(image, session_start):
     """Present the latest descriptor set to a file-backed device without an optical TOC."""
     with image.open("r+b") as handle:
@@ -37,7 +41,7 @@ def native_mount(image, mount):
     mount.mkdir()
     args = ["/usr/sbin/diskutil", "image", "attach", "--plist", "--readOnly", "--nobrowse",
             "--mountPoint", str(mount), str(image)]
-    result = subprocess.run(args, capture_output=True, timeout=30)
+    result = subprocess.run(args, capture_output=True, timeout=IMAGE_TIMEOUT)
     if result.returncode:
         print(f"{image.stem}: macOS mount refused (exit {result.returncode})", flush=True)
         return None
@@ -57,7 +61,7 @@ def native_mount(image, mount):
         return hashes
     finally:
         subprocess.run(["/usr/bin/hdiutil", "detach", "/dev/" + device], capture_output=True,
-                       check=True, timeout=20)
+                       check=True, timeout=IMAGE_TIMEOUT)
 
 
 def make_case(work, name, initial, addon, placed):
@@ -78,7 +82,7 @@ def check_session_mount(image, start, mount, expected, *, check=None):
     """Select the later session on a read-only, file-backed device as the current user."""
     mount.mkdir()
     reply = subprocess.check_output(["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--noMount",
-                                     "--plist", str(image)], timeout=30)
+                                     "--plist", str(image)], timeout=IMAGE_TIMEOUT)
     entity, = plistlib.loads(reply)["system-entities"]
     device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
     info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=15))
@@ -97,8 +101,7 @@ def check_session_mount(image, start, mount, expected, *, check=None):
             check(mount)
         print(f"PASS explicit session mount at LBA {start}, uid {os.getuid()}, {len(actual)} file hashes", flush=True)
     finally:
-        # Disk Arbitration can take over 20 seconds to release even a small read-only image.
-        subprocess.run(["/usr/bin/hdiutil", "detach", device], check=True, capture_output=True, timeout=120)
+        subprocess.run(["/usr/bin/hdiutil", "detach", device], check=True, capture_output=True, timeout=IMAGE_TIMEOUT)
 
 
 def verify_recovery_session(work, first, previous_addon, previous_files, expected):
