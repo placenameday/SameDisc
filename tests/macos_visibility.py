@@ -81,11 +81,11 @@ def check_session_mount(image, start, mount, expected, *, check=None):
                                      "--plist", str(image)], timeout=30)
     entity, = plistlib.loads(reply)["system-entities"]
     device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
+    info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=15))
+    if info.get("VirtualOrPhysical") != "Virtual" or not info.get("WholeDisk"):
+        raise InvalidImage("expected a virtual whole disk for the session mount test")
     try:
-        info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device], timeout=15))
-        if info.get("VirtualOrPhysical") != "Virtual" or not info.get("WholeDisk"):
-            raise InvalidImage("expected a virtual whole disk for the session mount test")
-        subprocess.run(["/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid", "-s", str(start),
+        subprocess.run(["/sbin/mount_cd9660", "-r", "-o", "rdonly,nodev,noexec,nosuid,nobrowse", "-s", str(start),
                         device, str(mount)], check=True, timeout=30)
         if not os.path.ismount(mount) or not os.statvfs(mount).f_flag & os.ST_RDONLY:
             raise InvalidImage("selected session is not mounted read-only")
@@ -97,7 +97,8 @@ def check_session_mount(image, start, mount, expected, *, check=None):
             check(mount)
         print(f"PASS explicit session mount at LBA {start}, uid {os.getuid()}, {len(actual)} file hashes", flush=True)
     finally:
-        subprocess.run(["/usr/bin/hdiutil", "detach", device], check=True, capture_output=True, timeout=20)
+        # Disk Arbitration can take over 20 seconds to release even a small read-only image.
+        subprocess.run(["/usr/bin/hdiutil", "detach", device], check=True, capture_output=True, timeout=120)
 
 
 def verify_recovery_session(work, first, previous_addon, previous_files, expected):
