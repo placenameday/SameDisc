@@ -2,23 +2,26 @@
 
 SameDisc 是一个 macOS 光盘续刻工具。把文件或文件夹拖进终端，确认后即可追加。旧文件保留在原来的盘面位置，写完会自动读回校验，光盘保持可追加。
 
-CLI 初版已进入日常试用，当前版本为 `v0.1.0-alpha.5`。它支持 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验性续刻。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。DVD-R 有独立的离线测试，实盘验收待做。 [试用版本](https://github.com/placenameday/SameDisc/tree/v0.1.0-alpha.5) · [CLI 设计](docs/tool-design.md)
+CLI 初版已进入日常试用，当前版本为 `v0.1.0-alpha.5`。它支持 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验性续刻。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。DVD-R 有独立的离线测试，实盘验收待做。 [试用版本](https://github.com/placenameday/SameDisc/releases/tag/v0.1.0-alpha.5) · [CLI 设计](docs/tool-design.md)
 
-## 使用命令行
+## 安装试用版
 
-需要 macOS、PATH 中的 Python 3.11 或更新版本，以及 `xorriso`。使用 Homebrew 时可以运行 `brew install xorriso`。 [Homebrew xorriso](https://formulae.brew.sh/formula/xorriso)
-
-在项目目录可先运行 `./samedisc --help` 查看帮助。要在任意目录使用，构建单文件命令并放进自己的命令目录。
+在已安装 Homebrew 的 Mac 上运行以下命令。Homebrew 会同时安装所需的 Python 和 `xorriso`。 [Homebrew](https://brew.sh/)
 
 ```sh
-python3 scripts/bundle.py
-mkdir -p "$HOME/.local/bin"
-install -m 755 work/dist/samedisc "$HOME/.local/bin/samedisc"
-export PATH="$HOME/.local/bin:$PATH"
-samedisc --version
+brew install placenameday/tap/samedisc
 ```
 
-如果 `~/.local/bin` 已在 PATH 里，可以跳过 `export`。需要新开的终端也能找到命令时，把这条 `export` 写入你的 shell 配置。
+装好后可以用内置样本检查，无需插盘。第一条显示 SameDisc 的版本，第二条返回 4 个合成文件的检查结果。
+
+```sh
+samedisc --version
+samedisc inspect --fixture nero --json
+```
+
+以后运行 `brew update` 和 `brew upgrade placenameday/tap/samedisc` 升级。也可以从发布页下载 `samedisc-0.1.0-alpha.5-macos.tar.gz`。手动安装请准备 Python 3.11 或更新版本和 `xorriso`，解压后按包内的 `INSTALL.md` 操作。 [下载试用版](https://github.com/placenameday/SameDisc/releases/tag/v0.1.0-alpha.5)
+
+## 使用命令行
 
 日常可以任选一种方式。
 
@@ -103,7 +106,7 @@ samedisc plan '/路径/会议 资料.pdf'
 
 ## 开发与测试
 
-在 macOS 上用 Python 3.11 或更高版本运行。测试依赖 PATH 中的 `xorriso`、`isoinfo` 和 `mkisofs`。后两者来自 cdrtools。
+在 macOS 上用 Python 3.11 或更高版本运行。测试依赖 PATH 中的 `xorriso`、`isoinfo` 和 `mkisofs`。后两者来自 cdrtools。 源码检出后可运行 `./samedisc --help`。使用 `python3 scripts/bundle.py` 可在 `work/dist/samedisc` 生成单文件命令。
 
 以下命令使用合成来源复现镜像构建。计划和生成的镜像保存在本机私有临时目录。
 
@@ -134,9 +137,13 @@ python3 tests/udf_append_workflow.py
 
 这些测试覆盖 CD Mode 1、XA Form 1、DVD 2048 字节扇区、中文名、混合区段、计划校验、盘满和短读。CD-R 和 DVD-R 的物理写入流程都可以用文件模拟。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
 
-反馈日常使用中的问题时，可附上 `samedisc --version` 的输出、盘型，以及问题发生在哪一步（准备、写入或读回）。复现材料使用合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
+## 反馈试用结果
+
+欢迎报告遇到的问题，也欢迎告诉我们哪些光驱和盘型成功完成续刻。请附上 `samedisc --version`、macOS 版本、盘型和操作步骤。如果做过跨平台测试，可注明 Windows 或 Nero 能否看见新增文件、能否继续追加。公开反馈请使用合成文件名和脱敏截图，保留原始办公文件在本机。 [提交反馈](https://github.com/placenameday/SameDisc/issues)
 
 ## English
+
+Install with `brew install placenameday/tap/samedisc`. To check the installation without a disc, run `samedisc inspect --fixture nero --json`. [Download the macOS trial](https://github.com/placenameday/SameDisc/releases/tag/v0.1.0-alpha.5) · [Report an issue](https://github.com/placenameday/SameDisc/issues)
 
 SameDisc is a macOS CLI for appending files to open data discs. Drop the same folder again to add new files. The CLI checks matching files by content, asks before writing, and verifies the recorded session. CD-R and a dedicated DVD+R have been tested across macOS, Windows, and Nero. File-backed tests cover ordinary single-layer DVD+R media with ISO9660/Joliet or supported UDF 1.02 layouts. DVD-R physical validation is pending. [CLI design](docs/tool-design.md)
 
