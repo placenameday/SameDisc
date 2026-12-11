@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from dedicated_workflow import run_inline
-from dvd_r_workflow import FileDVD, run_cli
+from dvd_r_workflow import FileDVD, changed_bytes, run_cli
 from dvd_udf_visibility_probe import mount_image
 from iso9660 import BLOCK, hash_entry
 from offline_sessions import append_image, reader
@@ -165,7 +165,7 @@ def check_native_mount(work, drive, expected):
     print("PASS with earlier recognition descriptors suppressed in the virtual test only, macOS read the full latest tree")
 
 
-def run(work, *, nero=False):
+def run(work, *, nero=False, native_mount=False):
     first = independent_source(work)
     drive = FileDVD(work)
     drive.addresses = [0, 3072, 6144, 9216]
@@ -181,8 +181,7 @@ def run(work, *, nero=False):
     paths = sorted(selected.iterdir())
     approve = mock.Mock(return_value=True)
 
-    with (mock.patch("dedicated_cd.SESSIONS", (ORIGINALS,)),
-          mock.patch("write_worker.run_confirmed", side_effect=run_inline),
+    with (mock.patch("write_worker.run_confirmed", side_effect=run_inline),
           mock.patch("physical.Path.home", return_value=work / "home"),
           mock.patch("os.open", side_effect=drive.open),
           mock.patch("stat.S_ISCHR", return_value=True),
@@ -193,7 +192,11 @@ def run(work, *, nero=False):
           mock.patch("cli.confirm_write", approve)):
         report = run_cli("inspect")
         assert report["appendable"] and report["filesystems"] == ["UDF"]
-        plan = run_cli("plan", "--test-disc", *paths)
+        with changed_bytes(drive.disc, 17 * BLOCK + 1, b"NSR03"):
+            assert not run_cli("inspect", reason="UNSUPPORTED_FORMAT")["appendable"]
+            run_cli("plan", *paths, status_code=1, reason="UNSUPPORTED_FORMAT")
+        run_cli("plan", "--test-disc", *paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
+        plan = run_cli("plan", *paths)
         assert plan["filesystem"] == "UDF" and plan["retained_files"] == len(ORIGINALS)
         approve.assert_not_called()
         assert not drive.write_hashes
@@ -204,6 +207,7 @@ def run(work, *, nero=False):
         if nero:
             nero_layout(drive)
             assert run_cli("inspect")["appendable"]
+            run_cli("plan", "--test-disc", final_file, status_code=1, reason="UNVERIFIED_TEST_DISC")
         result = run_cli(final_file)
         assert result["status"] == "verified" and result["session"] == 3
         assert run_cli("verify", "--plan", result["plan_path"])["session"] == 3
@@ -212,18 +216,13 @@ def run(work, *, nero=False):
         assert approve.call_count == len(drive.write_hashes) == 2
         assert [row["filesystems"] for row in run_cli("inspect", "--history")["history"]] == [["UDF"]] * 3
 
-        start, end = drive.ranges[-1]
-        with drive.disc.open("r+b") as handle:
-            anchor = (end - 1 - ANCHOR) * BLOCK
-            handle.seek(anchor)
-            byte = handle.read(1)
-            handle.seek(anchor)
-            handle.write(bytes([byte[0] ^ 0x80]))
-        assert not run_cli("inspect", reason="DIRECTORY_UNVERIFIED")["appendable"]
+        _, end = drive.ranges[-1]
+        with changed_bytes(drive.disc, (end - 1 - ANCHOR) * BLOCK, b"\x82"):
+            assert not run_cli("inspect", reason="DIRECTORY_UNVERIFIED")["appendable"]
+            run_cli("plan", final_file, status_code=1, reason="DIRECTORY_UNVERIFIED")
+            run_cli(final_file, status_code=1, reason="DIRECTORY_UNVERIFIED")
+        assert approve.call_count == 2
         assert len(drive.write_hashes) == 2
-        with drive.disc.open("r+b") as handle:
-            handle.seek(anchor)
-            handle.write(byte)
 
     first_files = {}
     expected_data = (ORIGINALS, ORIGINALS | ADDITIONS,
@@ -239,7 +238,8 @@ def run(work, *, nero=False):
     print("PASS two UDF appends, original file addresses, exact hashes, long Chinese names, empty data and damaged anchor gate")
     if nero:
         print("PASS append from Nero layout with relocated descriptors, a prior file entry and a long allocation descriptor")
-    check_native_mount(work, drive, expected_data[-1])
+    if native_mount:
+        check_native_mount(work, drive, expected_data[-1])
 
 
 if __name__ == "__main__":
@@ -247,4 +247,4 @@ if __name__ == "__main__":
         for label in ("samedisc", "nero"):
             work = Path(directory) / label
             work.mkdir()
-            run(work, nero=label == "nero")
+            run(work, nero=label == "nero", native_mount=True)

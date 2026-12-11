@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Use sparse files and mocked macOS commands to exercise the DVD-R workflow."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
@@ -152,6 +152,22 @@ def run_cli(*args, status_code=0, reason=None):
     if report["status"] in ("verify_failed", "write_unknown"):
         assert "100%" not in stderr.getvalue()
     return report
+
+
+@contextmanager
+def changed_bytes(image, offset, replacement):
+    with image.open("r+b") as handle:
+        handle.seek(offset)
+        original = handle.read(len(replacement))
+        assert len(original) == len(replacement)
+        handle.seek(offset)
+        handle.write(replacement)
+        handle.flush()
+        try:
+            yield
+        finally:
+            handle.seek(offset)
+            handle.write(original)
 
 
 def check_workflow(work):
@@ -449,8 +465,6 @@ def check_plus_workflow(work):
             disc_file.seek(first_file_lba * BLOCK)
             disc_file.write(bytes([original[0] ^ 1]))
         run_cli("plan", "--test-disc", *paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
-        assert not run_cli("inspect", reason="DVD_PLUS_R_TEST_ONLY")["appendable"]
-        run_cli(*paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
         with drive.disc.open("r+b") as disc_file:
             disc_file.seek(first_file_lba * BLOCK)
             disc_file.write(original)

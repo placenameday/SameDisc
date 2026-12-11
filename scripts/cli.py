@@ -57,7 +57,7 @@ HINTS = {
     "DISC_ID_UNAVAILABLE": "Check the optical drive connection and run inspect again.",
     "DIRECTORY_UNVERIFIED": "Run inspect --history to check whether an earlier directory can be read.",
     "DISC_READ_FAILED": "Check the drive connection. Run inspect --history to check for readable earlier directories.",
-    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc or a compatible UDF DVD+R test disc.",
+    "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc or a compatible UDF 1.02 DVD+R.",
     "DISC_CHANGED": "Return the original disc for readback, or inspect the current disc and create a new plan before writing.",
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
     "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
@@ -474,7 +474,7 @@ def execute_command(args):
             raise CliError("USAGE", "Select at least one file or directory.")
         if args.test_disc:
             from physical import prepare_plan
-            return prepare_plan(args.paths)
+            return prepare_plan(args.paths, fixture=True)
         if args.fixture:
             return create_plan(args.fixture, args.paths)
         from physical import prepare_selected

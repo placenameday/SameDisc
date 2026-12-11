@@ -166,10 +166,8 @@ def _current_disc_with_dvd_plus():
 
 def prepare_plan(paths, *, snapshot=None, fixture=True):
     if snapshot is None:
-        snapshot = _current_disc_with_dvd_plus() if fixture else current_disc()
+        snapshot = _current_disc_with_dvd_plus()
     medium = snapshot[0]["medium"]
-    if medium == "DVD+R" and not fixture:
-        raise DiscStatusError("UNSUPPORTED_MEDIA", "DVD+R writing requires a dedicated test plan.", medium=medium)
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
@@ -252,7 +250,7 @@ def prepare_selected(paths):
         if error.reason != "BLANK_DISC" or error.medium == "DVD+R":
             raise
         return prepare_first_plan(paths)
-    return prepare_plan(paths, snapshot=snapshot, fixture=snapshot[0]["medium"] == "DVD+R")
+    return prepare_plan(paths, snapshot=snapshot, fixture=False)
 
 
 def burn_selected(paths, confirm, *, preparing=None):
@@ -291,7 +289,7 @@ def _load_ready(path):
         raise CliError("INVALID_PLAN", "The retained file count is invalid.")
     disc = plan["disc"]
     medium = disc.get("medium")
-    if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] not in (FIRST_PLAN_KIND, PLAN_KIND))
+    if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] == FIRST_DATA_PLAN_KIND)
             or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
             or not isinstance(disc.get("drive"), dict) or not isinstance(disc["drive"].get("model"), str)
@@ -319,7 +317,7 @@ def _load_ready(path):
     elif source_digest is not None:
         raise CliError("INVALID_PLAN", "This plan cannot specify a DVD source directory digest.")
     if "filesystem" in plan or "volume_label" in plan:
-        if (plan.get("filesystem") != "UDF" or medium != "DVD+R" or plan["kind"] != PLAN_KIND
+        if (plan.get("filesystem") != "UDF" or medium != "DVD+R" or plan["kind"] in FIRST_KINDS
                 or not isinstance(plan.get("volume_label"), str) or not plan["volume_label"].isprintable()):
             raise CliError("INVALID_PLAN", "Use a verified UDF DVD+R append plan.")
     if plan["kind"] != FIRST_PLAN_KIND and (not plan["inputs"] or not (plan["files"] or plan["directories"])):
