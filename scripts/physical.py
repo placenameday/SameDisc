@@ -22,8 +22,9 @@ from append_image import (
 )
 from cd_device import DVD_CAPACITIES, DVD_PLUS_LABELS, DiscStatusError, blank_disc, current_disc
 from cli_plan import (
-    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, no_changes,
-    plan_digest, private_workspace, read_private_json, write_plan,
+    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, ensure_workspace_space, file_state, input_manifest,
+    no_changes, payload_blocks, plan_digest, private_workspace, read_private_json,
+    workspace_space_errors, write_plan,
 )
 from dedicated_cd import (
     ReadbackError, binding, hash_source_files, metadata_digest, prepare_data_source, prepare_source,
@@ -36,7 +37,7 @@ from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
 from terminal_ui import ProgressLine
 from udf import captured_volume_label, encode_name as encode_udf_name, is_udf_metadata
-from udf_append import build_udf_append, verify_udf_append
+from udf_append import MIN_UDF_HEADER_BYTES, build_udf_append, verify_udf_append
 
 
 IMAGE_NAME = "session.iso"
@@ -158,13 +159,42 @@ def _application_root():
     return root
 
 
-def _disc_inputs(paths, previous, disc, *, check_component=check_name, source=None, snapshot=None):
+def _minimum_workspace_bytes(files, *, udf=False):
+    payload_bytes = sum(file["bytes"] for file in files.values())
+    if udf:
+        # UDF copies payload directly into a sparse image.
+        return payload_bytes + MIN_UDF_HEADER_BYTES
+    # ISO keeps a staged copy and an image with sector-rounded data and at
+    # least three volume descriptor sectors (primary, Joliet and terminator).
+    return payload_bytes + (payload_blocks(files) + 3) * BLOCK
+
+
+def _check_workspace(files, *, udf=False):
+    with workspace_space_errors():
+        ensure_workspace_space(_application_root(), _minimum_workspace_bytes(files, udf=udf))
+
+
+@contextmanager
+def _planning_workspace(medium, required):
+    with workspace_space_errors():
+        root = _application_root()
+        ensure_workspace_space(root, required)
+        workspace = Path(mkdtemp(dir=root, prefix=medium.lower() + "-"))
+        try:
+            yield workspace
+        except BaseException:
+            shutil.rmtree(workspace)
+            raise
+
+
+def _disc_inputs(paths, previous, disc, *, check_component=check_name, source=None, snapshot=None, udf=False):
     def check_capacity(blocks):
         required = _with_session_overhead(blocks, source, disc["next_lba"], disc["medium"])
         ensure_space(required, disc["free_blocks"])
 
     return input_manifest(paths, previous, check_component=check_component, check_capacity=check_capacity,
-                          hash_original=lambda entries: hash_source_files(snapshot, source, entries))
+                          hash_original=lambda entries: hash_source_files(snapshot, source, entries),
+                          check_workspace=lambda files: _check_workspace(files, udf=udf))
 
 
 def _current_disc_with_dvd_plus():
@@ -189,13 +219,12 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     is_udf = is_udf_metadata(metadata, source.start)
     check_component = encode_udf_name if is_udf else check_name
     files, directories, skipped = _disc_inputs(inputs, previous, disc, check_component=check_component,
-                                               source=source, snapshot=snapshot)
+                                               source=source, snapshot=snapshot, udf=is_udf)
     new_directories = set(directories) - previous.keys()
     if not (files or new_directories):
         _require_same_disc(disc)
         return no_changes(skipped)
-    workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
-    try:
+    with _planning_workspace(medium, _minimum_workspace_bytes(files, udf=is_udf)) as workspace:
         image = workspace / IMAGE_NAME
         if is_udf:
             def check_capacity(count):
@@ -226,9 +255,6 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
         plan_path = workspace / "ready.json"
         write_plan(plan_path, plan, durable=True)
         return _summary(plan_path, plan)
-    except BaseException:
-        shutil.rmtree(workspace)
-        raise
 
 
 def prepare_first_plan(paths=None):
@@ -243,8 +269,11 @@ def prepare_first_plan(paths=None):
     medium = disc["medium"]
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
     files, directories, _ = ({}, [], {}) if paths is None else _disc_inputs(inputs, {}, disc)
-    workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
-    try:
+    required = _minimum_workspace_bytes(files)
+    if paths is None:
+        fixture_files = {path: {"bytes": len(data)} for path, data in SESSIONS[0].items()}
+        required = _minimum_workspace_bytes(fixture_files) + sum(file["bytes"] for file in fixture_files.values())
+    with _planning_workspace(medium, required) as workspace:
         image = workspace / IMAGE_NAME
         if paths is None:
             with TemporaryDirectory(dir=workspace) as staging:
@@ -265,9 +294,6 @@ def prepare_first_plan(paths=None):
         path = workspace / "ready.json"
         write_plan(path, plan, durable=True)
         return _summary(path, plan)
-    except BaseException:
-        shutil.rmtree(workspace)
-        raise
 
 
 def prepare_selected(paths):

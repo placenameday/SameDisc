@@ -129,6 +129,26 @@ def run(work):
         approve.assert_not_called()
         assert not drive.write_hashes
 
+        # Exercise both space-recovery prompts with a real planner and a file-backed disc.
+        oversized = work / "large selection.bin"
+        with oversized.open("wb") as stream:
+            stream.truncate(4 * 1024**2)
+        drive.free_override = 5000
+        with mock.patch("cli.confirm_write", return_value=False) as decline:
+            _, terminal = browse(f"{shlex.quote(str(oversized))} {shlex.quote(str(second))}\nremove 1\n\n")
+            assert "Not enough disc space" in terminal
+            decline.assert_called_once()
+            assert decline.call_args.args[0]["selected_names"] == [second.name]
+        drive.free_override = None
+        space = iter([0])
+        with (mock.patch("cli_plan.shutil.disk_usage", side_effect=lambda _: mock.Mock(free=next(space, 2**32))),
+              mock.patch("cli.confirm_write", return_value=False) as decline):
+            _, terminal = browse(f"{shlex.quote(str(second))}\n\n")
+            assert "Not enough space on this Mac" in terminal
+            decline.assert_called_once()
+            assert decline.call_args.args[0]["selected_names"] == [second.name]
+        assert not drive.write_hashes
+
         plan = run_cli("plan", second)
         ready = Path(plan["plan_path"])
         required = 16 * ((plan["image_blocks"] + 15) // 16) + 4608

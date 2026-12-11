@@ -1,5 +1,7 @@
 """Create and build private, file-backed preview plans."""
 
+from contextlib import contextmanager
+import errno
 from hashlib import file_digest, sha256
 import json
 import os
@@ -64,7 +66,8 @@ def _content_conflict(target):
     return CliError("NAME_CONFLICT", f"{target!r} is already on the disc with different contents.")
 
 
-def input_manifest(paths, original, *, check_component=check_name, hash_original=None, check_capacity=None):
+def input_manifest(paths, original, *, check_component=check_name, hash_original=None,
+                   check_capacity=None, check_workspace=None):
     validate_names(original, check_component=check_component)
     known = {path_key(path): (path, entry.directory) for path, entry in original.items()}
     files = {}
@@ -113,8 +116,11 @@ def input_manifest(paths, original, *, check_component=check_name, hash_original
             raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
         if 1 + len(directories | {path for path, entry in original.items() if entry.directory}) > MAX_DIRECTORY_BLOCKS:
             raise DirectoryLimitExceeded(f"The combined tree exceeds the {MAX_DIRECTORY_BLOCKS:,}-block directory limit.")
-        if check_capacity is not None and (files or directories - original.keys()):
-            check_capacity(payload_blocks(files))
+        if files or directories - original.keys():
+            if check_capacity is not None:
+                check_capacity(payload_blocks(files))
+            if check_workspace is not None:
+                check_workspace(files)
         if skipped:
             if hash_original is None:
                 raise InvalidImage("No verified reader for the existing file contents.")
@@ -203,6 +209,23 @@ def ensure_space(required, available):
                        f"This session needs {required} blocks including reserved overhead. "
                        f"The disc has {available} blocks available.",
                        details={"required_blocks": required, "free_blocks": available})
+
+
+def ensure_workspace_space(path, required):
+    free = shutil.disk_usage(path).free
+    if required > free:
+        raise CliError("WORKSPACE_FULL", "This Mac does not have enough space to prepare the image.",
+                       details={"required_bytes": required, "free_bytes": free})
+
+
+@contextmanager
+def workspace_space_errors():
+    try:
+        yield
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise CliError("WORKSPACE_FULL", "This Mac ran out of space for the plan or image.") from error
+        raise
 
 
 def create_plan(fixture, paths):

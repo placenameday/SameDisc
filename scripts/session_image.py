@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections import Counter
+import errno
 from functools import lru_cache
 from hashlib import file_digest, sha256
 import os
@@ -227,12 +228,24 @@ def _repair_joliet_parents(image, start):
             handle.write(fields)
 
 
+def _run_iso_builder(command):
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode and any(
+        line.startswith(b"libburn : ") and line.endswith(b" : " + os.fsencode(os.strerror(errno.ENOSPC)))
+        and (b" : Cannot write desired amount of " in line
+             or b" : Failed to open device (a pseudo-drive) : " in line)
+        for line in result.stderr.splitlines()
+    ):
+        raise OSError(errno.ENOSPC, "The local ISO image could not be written.")
+    return result
+
+
 def write_initial_iso(output, directory, volume_id):
     """Generate a first-session ISO9660/Joliet image from a local staging directory."""
     command = ["xorriso", "-no_rc", "-abort_on", "FAILURE", "-local_charset", "UTF-8",
                "-as", "mkisofs", "-J", "--norock", "-V", volume_id,
                "-o", str(output), str(directory)]
-    result = subprocess.run(command, capture_output=True)
+    result = _run_iso_builder(command)
     if result.returncode:
         raise InvalidImage(f"xorriso could not build the first-session image (exit {result.returncode})")
     output.chmod(0o600)
@@ -247,7 +260,7 @@ def _run_xorriso(output, source_map, source, next_lba, mapped, destination, volu
         "-outdev", f"stdio:{output}", "-rockridge", "off", "-joliet", "on",
         "-volid", volume_id, "-map", str(mapped), destination, "-commit", "-end",
     ]
-    result = subprocess.run(command, capture_output=True)
+    result = _run_iso_builder(command)
     if b"el-torito" in result.stderr.lower():
         raise InvalidImage("xorriso reported boot metadata outside supported append formats")
     if result.returncode:

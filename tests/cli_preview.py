@@ -428,46 +428,110 @@ def check_background_exit_status():
     print("PASS CLI reports nonzero exit status for rejected or unstarted background writes")
 
 
-def check_capacity_retry():
+def check_capacity_retry(work):
     class Console(StringIO):
         def isatty(self):
             return True
 
+    same_left = work / "left" / "会议 记录.pdf"
+    same_right = work / "right" / "会议 记录.pdf"
+    extra = work / "a file with spaces.txt"
+    over = work / "large.iso"
+    for source, size in ((same_left, 1024), (same_right, 2048), (extra, 3072), (over, 8192)):
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(bytes(size))
+
     disc = {"status": "inspected", "medium": "CD-R", "appendable": True, "free_blocks": 309248}
     summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024, "image_blocks": 512,
-               "free_blocks": disc["free_blocks"], "selected_names": ["会议 记录.pdf", "照片"]}
+               "free_blocks": disc["free_blocks"], "selected_names": [same_left.name, extra.name]}
 
     def prepare(paths):
-        if paths == ["large.iso"]:
+        if str(over) in paths:
             ensure_space(332800, disc["free_blocks"])
+        input_manifest(paths, {})
         return summary
 
     def decline(_path, confirm, **_options):
         assert not confirm(summary)
         return {"status": "cancelled"}
 
-    for args, initial_input in (([], "large.iso\n"), (["large.iso"], "")):
-        for selection in ("会议\\ 记录.pdf 照片\nn\n", "\n", ""):
-            with (mock.patch("cli.inspect_disc", return_value=disc) as inspect,
-                  mock.patch("physical.prepare_selected", side_effect=prepare) as selected,
-                  mock.patch("physical.append_once", side_effect=decline) as append,
-                  mock.patch("physical._discard_unstarted", return_value=False),
-                  mock.patch("cli.sys.stdin", Console(initial_input + selection)),
-                  mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80", "NO_COLOR": "1"}),
-                  redirect_stdout(Console()), redirect_stderr(Console()) as terminal):
-                assert cli_main(args) == 0
-            output = terminal.getvalue()
-            assert inspect.call_count == int(not args)
-            assert output.count("Drag files or folders") == (1 if args else 2)
-            assert output.index("Not enough disc space") < output.rindex("Drag files or folders")
-            assert selected.call_args_list[0] == mock.call(["large.iso"])
-            if selection.strip():
-                assert selected.call_args_list[1:] == [mock.call(["会议 记录.pdf", "照片"])]
-                assert append.call_count == 1 and output.count("Write to disc? [y/N]") == 1
-            else:
-                assert selected.call_count == 1 and "Write to disc?" not in output
-                append.assert_not_called()
-    print("PASS both terminal entry points return to file selection after insufficient space")
+    def terminal(args, responses, preparations=prepare, complete=decline, columns="80"):
+        with (mock.patch("cli.inspect_disc", return_value=disc) as inspect,
+              mock.patch("physical.prepare_selected", side_effect=preparations) as selected,
+              mock.patch("physical.append_once", side_effect=complete) as append,
+              mock.patch("physical._discard_unstarted", return_value=False),
+              mock.patch("cli.sys.stdin", Console(responses)),
+              mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": columns, "NO_COLOR": "1"}),
+              redirect_stdout(Console()), redirect_stderr(Console()) as ui):
+            code = cli_main(args)
+        assert inspect.call_count == int(not args)
+        return code, ui.getvalue(), selected.call_args_list, append.call_count
+
+    original = [str(path) for path in (same_left, same_right, over)]
+    drag = shlex.join(original) + "\n"
+    add = shlex.quote(str(extra))
+    edited = [str(same_left), str(extra)]
+    for args, initial_input in (([], drag), (original, "")):
+        edits = f"remove 2 99\nunknown\nremove 2 3\n{add}\n\nn\n"
+        code, output, calls, confirms = terminal(args, initial_input + edits)
+        assert code == 0 and confirms == 1
+        assert calls == [mock.call(original), mock.call(edited)]
+        assert output.count("Write to disc? [y/N]") == 1
+        assert f"1. {same_left.name}  1.0 KiB\n      left" in output
+        assert f"2. {same_right.name}  2.0 KiB\n      right" in output
+        assert "11.0 KiB selected file data" in output and "4.0 KiB selected file data" in output
+        assert "Enter the numbers to remove" in output and "Choose remove, add, replace" in output
+
+        for cancel in ("cancel\n", "", "add\n", "replace\n"):
+            code, output, calls, confirms = terminal(args, initial_input + cancel)
+            assert code == 0 and confirms == 0
+            assert calls == [mock.call(original)] and "Write to disc?" not in output
+
+        code, output, calls, confirms = terminal(args, initial_input + f"replace {add}\nretry\nn\n", columns="32")
+        assert code == 0 and confirms == 1
+        assert calls == [mock.call(original), mock.call([str(extra)])]
+        selection_section = output.split("Selected items")[1].split("remove 1 3")[0]
+        assert all(sum(2 if east_asian_width(char) in "FW" else 1 for char in line) < 32
+                   for line in selection_section.splitlines())
+
+    for details in ({}, {"free_bytes": 1, "required_bytes": 2}):
+        workspace_full = CliError("WORKSPACE_FULL", "This Mac ran out of space.", details=details)
+        code, output, calls, confirms = terminal(edited, "retry\nn\n", [workspace_full, summary])
+        assert (code, confirms, calls) == (0, 1, [mock.call(edited), mock.call(edited)])
+        assert "Selected items" in output and output.count("Write to disc?") == 1
+
+    workspace_full = CliError("WORKSPACE_FULL", "This Mac ran out of space.")
+    code, output, calls, confirms = terminal([str(same_left.parent)], "cancel\n", [workspace_full])
+    assert (code, confirms, calls) == (0, 0, [mock.call([str(same_left.parent)])])
+    assert "Folder sizes checked on review" in output and "0 B" not in output
+
+    missing = str(work / "missing.pdf")
+    code, output, calls, confirms = terminal(
+        original, f"remove 1 2 3\n\nadd {shlex.quote(missing)}\n\nreplace\n{add}\n\nn\n")
+    assert (code, confirms, calls) == (0, 1, [mock.call(original), mock.call([missing]), mock.call([str(extra)])])
+    assert "Add files or folders first" in output and "could not open 'missing.pdf'" in output
+
+    for error in (CliError("WORKSPACE_FULL", "Mac filled up after confirmation."),
+                  CliError("INSUFFICIENT_SPACE", "Disc changed after confirmation.",
+                           details={"required_blocks": 2, "free_blocks": 1})):
+        def fail_after_review(_path, confirm, **_options):
+            assert confirm(summary)
+            raise error
+
+        code, output, calls, confirms = terminal(edited, "y\nretry\n", complete=fail_after_review)
+        assert (code, confirms, calls) == (1, 1, [mock.call(edited)])
+        assert "Selected items" not in output and output.count("Write to disc?") == 1
+
+    with (mock.patch("physical.prepare_selected", side_effect=prepare) as selected,
+          mock.patch("physical.append_once") as append,
+          mock.patch("cli.sys.stdin", StringIO("retry\n")),
+          redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as terminal_output):
+        assert cli_main(["burn", *original, "--json"]) == 1
+    selected.assert_called_once_with(original)
+    append.assert_not_called()
+    assert json.loads(output.getvalue())["reason"] == "INSUFFICIENT_SPACE"
+    assert not terminal_output.getvalue().strip().replace("Preparing files", "")
+    print("PASS capacity errors retain editable selections only before write confirmation")
 
 
 def check_interactive_recovery(work):
@@ -551,6 +615,7 @@ if __name__ == "__main__":
     check_disc_display()
     check_review_and_results()
     check_background_exit_status()
-    check_capacity_retry()
+    with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
+        check_capacity_retry(Path(folder))
     with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
         check_interactive_recovery(Path(folder))

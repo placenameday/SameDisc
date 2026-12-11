@@ -1,12 +1,14 @@
 """SameDisc's terminal entry point and versioned JSON adapter."""
 
 import argparse
+from collections import defaultdict
 import errno
 import json
 import os
 from pathlib import Path
 import plistlib
 import shlex
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -18,10 +20,10 @@ from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage
 from joliet_names import DiscNameError
-from terminal_ui import Terminal, byte_size, elapsed_time, text_value
+from terminal_ui import Terminal, _shorten_disc_name, byte_size, elapsed_time, text_value
 
 
-VERSION = "0.1.0-alpha.4"
+VERSION = "0.1.0-alpha.5"
 COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status", "open"}
 
 SELECTION_HINTS = {
@@ -61,7 +63,7 @@ HINTS = {
     "UNSUPPORTED_FORMAT": "Use an open ISO9660/Joliet data disc or a compatible UDF 1.02 DVD+R.",
     "DISC_CHANGED": "Return the original disc for readback, or inspect the current disc and create a new plan before writing.",
     "IMAGE_MISMATCH": "Create a new plan and verify its image before writing.",
-    "WORKSPACE_FULL": "Free space on this Mac, then create a new plan.",
+    "WORKSPACE_FULL": "Free up space on this Mac for the temporary files.",
     "UNVERIFIED_TEST_DISC": "Use the dedicated test disc containing the built-in session A files.",
     "UNVERIFIED_DATA_DISC": "Use inspect --history to check the disc before creating another write plan.",
     "MISSING_XORRISO": "Install xorriso and make it available on your PATH. With Homebrew, run brew install xorriso.",
@@ -188,6 +190,15 @@ def emit(result, json_output, *, compact=False):
         if hint:
             report["hint"] = hint
         print(json.dumps(report, ensure_ascii=False))
+    elif result["status"] == "rejected" and reason == "WORKSPACE_FULL":
+        ui = Terminal(sys.stderr)
+        ui.line()
+        ui.status("Not enough space on this Mac", "bad")
+        if "required_bytes" in result and "free_bytes" in result:
+            short = result["required_bytes"] - result["free_bytes"]
+            ui.details(f"At least {byte_size(short)} short", f"{byte_size(result['free_bytes'])} available",
+                       emphasize_first=True)
+        ui.details(hint)
     elif result["status"] == "rejected" and reason == "INSUFFICIENT_SPACE":
         ui = Terminal(sys.stderr)
         required = result["required_blocks"] * BLOCK
@@ -386,8 +397,116 @@ def emit_rejection(error, json_output=False, *, compact=False):
     emit({"status": "rejected", "reason": error.reason, "message": str(error), **details}, json_output, compact=compact)
 
 
+def read_selection(ui):
+    print(f"   {ui.style(ui.symbol('›', '>'), 'title')} ", file=ui.stream, end="", flush=True)
+    return sys.stdin.readline()
+
+
+def selection_paths(line):
+    return [os.path.expanduser(path) for path in shlex.split(line)]
+
+
+def show_selection(ui, paths, free_blocks):
+    ui.section("Selected items")
+    names = defaultdict(set)
+    for path in paths:
+        full = Path(os.path.abspath(path))
+        names[full.name].add(str(full.parent))
+    total = 0
+    regular_files = 0
+    has_folder = False
+    for number, path in enumerate(paths, 1):
+        full = Path(os.path.abspath(path))
+        prefix = f"   {number}. "
+        ellipsis = ui.symbol("…", ".")
+        limit = max(1, ui.width - len(prefix) - 1)
+        size = ""
+        try:
+            info = os.lstat(path)
+        except (OSError, ValueError):
+            pass
+        else:
+            if stat.S_ISREG(info.st_mode):
+                regular_files += 1
+                total += info.st_size
+                size = f"  {byte_size(info.st_size)}"
+            elif stat.S_ISDIR(info.st_mode):
+                has_folder = True
+        indent = " " * len(prefix)
+        separate_size = size and limit - len(size) < 12
+        name_limit = limit if separate_size else max(1, limit - len(size))
+        label = _shorten_disc_name(full.name or str(full), name_limit, ellipsis)
+        ui.line(prefix + label + ("" if separate_size else size))
+        if separate_size:
+            ui.line(indent + size.strip())
+        parents = names[full.name]
+        if len(parents) > 1:
+            parent = os.path.relpath(full.parent, os.path.commonpath(parents))
+            ui.line(indent + _shorten_disc_name(parent, limit, ellipsis))
+    if not paths:
+        ui.details("No items selected")
+    elif regular_files:
+        label = "selected file data" if regular_files == len(paths) else "in top-level files"
+        ui.details(f"{byte_size(total)} {label}")
+    if has_folder:
+        ui.details("Folder sizes checked on review")
+    if free_blocks is not None:
+        ui.details(f"{byte_size(free_blocks * BLOCK)} writable", "last check")
+
+
+def edit_selection(paths, ui, free_blocks):
+    paths = paths.copy()
+    while True:
+        show_selection(ui, paths, free_blocks)
+        ui.details("remove 1 3", "add", "replace", "cancel")
+        ui.details("Drag to add", "Return to review")
+        line = read_selection(ui)
+        if not line:
+            return None
+        words = line.rstrip("\r\n").split(maxsplit=1)
+        command = words[0].casefold() if words else "retry"
+        arguments = words[1] if len(words) == 2 else ""
+        if command == "cancel" and not arguments:
+            return None
+        if command == "retry" and not arguments:
+            if paths:
+                return paths
+            ui.details("Add files or folders first.")
+        elif command == "remove":
+            try:
+                numbers = {int(value) for value in arguments.split()}
+                if not numbers or min(numbers) < 1 or max(numbers) > len(paths):
+                    raise ValueError
+            except ValueError:
+                ui.details("Enter the numbers to remove, e.g. remove 1 3.")
+                continue
+            paths = [path for number, path in enumerate(paths, 1) if number not in numbers]
+        else:
+            explicit = command in ("add", "replace")
+            if explicit:
+                line = arguments
+                if not line:
+                    ui.details("Drag files or folders", "Press Return")
+                    line = read_selection(ui)
+                    if not line:
+                        return None
+            try:
+                chosen = selection_paths(line)
+            except ValueError:
+                ui.details("The file paths have an unmatched quote or escape.")
+                continue
+            if not explicit and not all("/" in path or os.path.lexists(path) for path in chosen):
+                ui.details("Choose remove, add, replace, retry or cancel.")
+                continue
+            if chosen:
+                paths = chosen if command == "replace" else paths + chosen
+                paths = list({os.path.abspath(path): path for path in paths}.values())
+
+
 def burn_interactively(paths=None):
     ui = Terminal(sys.stderr)
+    editing = False
+    free_blocks = None
 
     def review(summary):
         nonlocal review_started
@@ -398,26 +517,35 @@ def burn_interactively(paths=None):
         if paths is None:
             ui.line()
             ui.details("Drag files or folders", "Press Return to review")
-            print(f"   {ui.style(ui.symbol('›', '>'), 'title')} ", file=sys.stderr, end="", flush=True)
             try:
-                paths = shlex.split(sys.stdin.readline())
+                paths = selection_paths(read_selection(ui))
             except ValueError:
                 emit_rejection(CliError("INVALID_SELECTION", "The file paths have an unmatched quote or escape."))
                 continue
             if not paths:
                 return None
-            paths = [os.path.expanduser(path) for path in paths]
         review_started = False
         try:
             return run_burn(paths, confirm=review)
         except (CliError, DiscStatusError, DirectoryLimitExceeded) as error:
             can_recheck = error.reason in MEDIA_RECHECK
-            if review_started or (error.reason not in SELECTION_HINTS and not can_recheck):
+            capacity_error = error.reason in ("INSUFFICIENT_SPACE", "WORKSPACE_FULL")
+            if review_started or (not capacity_error and error.reason not in SELECTION_HINTS and not can_recheck):
                 raise
             emit_rejection(error, compact=True)
-            if can_recheck and (not ask_yes_no("Check the disc again?") or not inspect_for_selection(False)):
+            if can_recheck:
+                if not ask_yes_no("Check the disc again?") or not inspect_for_selection(False):
+                    return None
+                free_blocks = None
+            if error.reason == "INSUFFICIENT_SPACE":
+                free_blocks = error.details.get("free_blocks")
+            editing = editing or capacity_error
+            if not editing:
+                paths = None
+                continue
+            paths = edit_selection(paths, ui, free_blocks)
+            if paths is None:
                 return None
-            paths = None
 
 
 def inspect_for_selection(json_output):

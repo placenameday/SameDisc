@@ -10,12 +10,20 @@ from struct import pack, pack_into, unpack_from
 from tempfile import TemporaryDirectory
 
 from append_image import _append_layout, _unused_output
+from cli_plan import ensure_workspace_space
 from iso9660 import BLOCK, DirectoryLimitExceeded, Entry, InvalidImage, hash_entry
 from session_image import MAX_DIRECTORY_BLOCKS, validate_range, verified_digest
 from udf import (
-    ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, FILE_SET, INTEGRITY, MAX_EXTENT, VOLUME_SEQUENCES, VOLUME_TAGS,
+    ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, FILE_SET, INTEGRITY, MAX_EXTENT, VOLUME_SEQUENCES, VOLUME_TAGS, VRS,
     blocks, check_tag, encode_name, read_udf, u16, write_tag,
 )
+
+
+# VRS, two volume sequences, the integrity and file-set descriptor pairs,
+# the first anchor, and the minimum tail needed to place the N-256 anchor.
+MIN_UDF_HEADER_BYTES = (
+    len(VRS) + len(VOLUME_SEQUENCES) * len(VOLUME_TAGS) + 4 + 1 + ANCHOR + 1
+) * BLOCK
 
 
 def _block_reader(handle, start, count):
@@ -136,7 +144,7 @@ def _write_headers(handle, old, source_lba, start, partition_end, end, root, ids
         write_tag(data, kind, destination, size)
         _write_blocks(handle, start, start + offset, data)
 
-    for i in (16, 17, 18):
+    for i in range(16, 16 + len(VRS)):
         _write_blocks(handle, start, start + i, old.metadata[source_lba + i])
 
     def volume_update(data):
@@ -234,6 +242,12 @@ def build_udf_append(output, metadata, source, start, previous, ranges, addition
 
     end = (offset + ANCHOR + 1 + 15) // 16 * 16
     check_capacity(end - start)
+    # Count actual written regions. The image also contains unwritten gaps
+    # between headers and sector-aligned data extents.
+    required = (MIN_UDF_HEADER_BYTES + (end - offset - ANCHOR - 1) * BLOCK
+                + len(expected) * FILE_ENTRY_HEADER + sum(map(len, dir_data.values()))
+                + sum(data_extents[name][1] for name in additions))
+    ensure_workspace_space(output.parent, required)
     moment = datetime.now(timezone.utc)
     timestamp = pack("<HH8B", 0x1000, moment.year, moment.month, moment.day,
                      moment.hour, moment.minute, moment.second, 0, 0, 0)

@@ -144,6 +144,16 @@ def check_disc_failures():
     with mock.patch("cli.create_plan", side_effect=OSError(errno.ENOSPC, NAME)), redirect_stdout(stdout):
         assert cli.main(["plan", "--fixture", "nero", "sample.txt", "--json"]) == 1
     assert json.loads(stdout.getvalue())["reason"] == "WORKSPACE_FULL" and NAME not in stdout.getvalue()
+    short = cli_plan.CliError("WORKSPACE_FULL", "Insufficient local space.",
+                              details={"required_bytes": 10 * 1024**2, "free_bytes": 10 * 1024**2 - 1})
+    with (mock.patch("cli.create_plan", side_effect=short), redirect_stderr(StringIO()) as diagnostic,
+          redirect_stdout(StringIO()) as report):
+        assert cli.main(["plan", "--fixture", "nero", NAME]) == 1
+        assert cli.main(["plan", "--fixture", "nero", NAME, "--json"]) == 1
+    assert "Not enough space on this Mac" in diagnostic.getvalue() and "1 B short" in diagnostic.getvalue()
+    assert "disc space" not in diagnostic.getvalue() and NAME not in diagnostic.getvalue() + report.getvalue()
+    result = json.loads(report.getvalue())
+    assert result["required_bytes"] - result["free_bytes"] == 1 and "free_blocks" not in result
     print("PASS full, closed, unknown capacity, short read, damaged history and local storage diagnostics")
 
 
