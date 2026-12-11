@@ -2,7 +2,7 @@
 
 SameDisc 是一个 macOS 光盘续刻工具。把文件或文件夹拖进终端，确认后即可追加。旧文件保留在原来的盘面位置，写完会自动读回校验，光盘保持可追加。
 
-`v0.1.0-alpha.5` 支持 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验性续刻。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。DVD-R 有独立的离线测试，实盘验收待做。 [CLI 设计](docs/tool-design.md)
+CLI 初版已进入日常试用，当前版本为 `v0.1.0-alpha.5`。它支持 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验性续刻。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。DVD-R 有独立的离线测试，实盘验收待做。 [试用版本](https://github.com/placenameday/SameDisc/tree/v0.1.0-alpha.5) · [CLI 设计](docs/tool-design.md)
 
 ## 使用命令行
 
@@ -134,7 +134,7 @@ python3 tests/udf_append_workflow.py
 
 这些测试覆盖 CD Mode 1、XA Form 1、DVD 2048 字节扇区、中文名、混合区段、计划校验、盘满和短读。CD-R 和 DVD-R 的物理写入流程都可以用文件模拟。`macos_visibility.py` 在 macOS 只读挂载合成镜像，核对 Finder 所依赖的原生文件系统视图。测试使用生成的夹具，无需实体光盘。
 
-提交问题时请提供可复现的合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
+反馈日常使用中的问题时，可附上 `samedisc --version` 的输出、盘型，以及问题发生在哪一步（准备、写入或读回）。复现材料使用合成数据或脱敏结果。目录清单、卷标和实际办公盘镜像请留在本机。
 
 ## English
 
