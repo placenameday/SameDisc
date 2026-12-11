@@ -60,10 +60,12 @@ def nero_layout(drive):
         offset = (lba - start) * BLOCK
         return memoryview(data)[offset:offset + BLOCK]
 
-    new_reserve = end - 32
+    # Vary the main sequence too so readers cannot assume SameDisc's +32 slot.
+    new_main, new_reserve = start + 80, end - 32
     for address in range(start + ANCHOR, end):
         anchor = sector(address)
         if u16(anchor, 0) == 2 and u32(anchor, 12) == address:
+            pack_into("<I", anchor, 20, new_main)
             pack_into("<I", anchor, 28, new_reserve)
             write_tag(anchor, 2, address, 512)
     for address in range(new_reserve, new_reserve + 16):
@@ -77,10 +79,10 @@ def nero_layout(drive):
         if kind == 6:
             pack_into("<I", main, 248, BLOCK)
             pack_into("<I", main, 436, start + 128)
-        write_tag(main, kind, main_lba, size)
-        backup = sector(new_reserve + index)
-        backup[:] = main
-        write_tag(backup, kind, new_reserve + index, size)
+        for destination in (new_main + index, new_reserve + index):
+            sector(destination)[:] = main
+            write_tag(sector(destination), kind, destination, size)
+        main[:] = bytes(BLOCK)
         sector(start + 48 + index)[:] = bytes(BLOCK)
     for index, kind in enumerate((9, 8)):
         prior = current.integrity_lba + index

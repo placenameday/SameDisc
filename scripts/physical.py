@@ -34,7 +34,7 @@ from progress_eta import ReadbackProgress
 from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
 from terminal_ui import ProgressLine
-from udf import is_udf_metadata, volume_label
+from udf import captured_volume_label, is_udf_metadata
 from udf_append import build_udf_append, verify_udf_append
 
 
@@ -197,7 +197,7 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
         if medium in DVD_CAPACITIES:
             plan["source_metadata_sha256"] = metadata_digest(metadata)
         if is_udf:
-            plan.update(filesystem="UDF", volume_label=volume_label(metadata[source.start + 35]))
+            plan.update(filesystem="UDF", volume_label=captured_volume_label(metadata, source.start))
         plan["plan_id"] = plan_digest(plan)
         plan_path = workspace / "ready.json"
         write_plan(plan_path, plan, durable=True)
@@ -357,7 +357,7 @@ def _check_ready(plan_path, plan):
         if source is None:
             verified = verify_initial_files(image, _inputs(files), set(directories), APPEND_VOLUME_ID)
         elif plan.get("filesystem") == "UDF":
-            if plan["volume_label"] != volume_label(metadata[source.start + 35]):
+            if plan["volume_label"] != captured_volume_label(metadata, source.start):
                 raise CliError("PLAN_CHANGED", "The approved UDF volume label differs from the source.")
             verified = verify_udf_append(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories),
                                          expected_volume=plan["volume_label"])

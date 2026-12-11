@@ -118,6 +118,12 @@ class UdfTree:
     fileset_lba: int
 
 
+def captured_volume_label(metadata, start):
+    """Read the logical volume identifier from an already verified capture."""
+    main = u32(metadata[start + ANCHOR], 20)
+    return volume_label(metadata[main + VOLUME_TAGS.index(6)])
+
+
 def volume_label(descriptor):
     field = descriptor[84:212]
     size = field[-1]
