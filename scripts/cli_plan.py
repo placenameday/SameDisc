@@ -83,7 +83,7 @@ def input_manifest(paths, original, *, hash_original=None, check_capacity=None):
         key = path_key(target)
         if key in known:
             if known[key] != (target, directory):
-                raise CliError("NAME_CONFLICT", f"{target!r} conflicts with {known[key][0]!r} in spelling or item type.")
+                raise CliError("NAME_CONFLICT", f"{target!r} conflicts with another item in spelling or type.")
             if not directory:
                 selected = files.get(target) or skipped.get(target)
                 if selected is not None:

@@ -97,6 +97,7 @@ def check_rejections(work):
     note.write_bytes(b"conflicts with the synthetic disc")
     conflict = cli(work, "plan", "--fixture", "nero", str(note), reason="NAME_CONFLICT")
     assert note.name in conflict["message"] and str(note) not in conflict["message"]
+    assert "ascii.txt" not in conflict["message"]
     exact = work / "ascii.txt"
     exact.write_bytes(b"short")
     with (mock.patch("cli_plan.file_state", side_effect=AssertionError("different sizes require no local read")),
