@@ -2,7 +2,7 @@
 
 SameDisc 是一个 macOS 光盘续刻工具。把文件或文件夹拖进终端，确认后即可追加。旧文件保留在原来的盘面位置，写完会自动读回校验，光盘保持可追加。
 
-`v0.1.0-alpha.2` 包含 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验支持。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。普通 DVD+R 的自选文件流程已用文件镜像验证。DVD-R 有独立的离线测试，实盘验收待做。 [CLI 设计](docs/tool-design.md)
+`v0.1.0-alpha.3` 包含 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验支持。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。普通 DVD+R 的自选文件流程已用文件镜像验证。DVD-R 有独立的离线测试，实盘验收待做。 [CLI 设计](docs/tool-design.md)
 
 ## 使用命令行
 
@@ -63,6 +63,8 @@ samedisc plan '/路径/会议 资料.pdf'
 
 已有内容的开放单层 DVD+R 可以从受支持的 UDF 1.02 目录继续追加。新会话保留旧文件的光盘地址，只写目录和新增正文。日常使用 `samedisc 文件路径`。分步核对时，可以用 `samedisc inspect --history` 查看文件系统，用 `samedisc plan 文件路径` 准备区段，再用 `samedisc append --plan PLAN_PATH` 确认写入并读回。
 
+在这种 UDF 盘上，文件名或文件夹名只用英文、数字等 Latin-1 字符时，最长 254 个字符。名称里有汉字时，整段名称用双字节保存，上限为 127 个字符，扩展名也算在内。超过上限会在准备刻录时提示改名。Joliet 盘的上限仍是 64 个字符。
+
 当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、带独立 Mac 目录的 HFS 混合盘、虚拟分区和其他 UDF 版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 导入 Nero 写入的会话并生成下一段镜像已通过只读实盘预检，实体写入及纯 UDF 首刻后的续刻待验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
 
 ## 专用 CD-R 验收
@@ -120,6 +122,7 @@ python3 tests/dedicated_workflow.py
 python3 tests/dvd_r_workflow.py
 python3 tests/dvd_plus_data_workflow.py
 python3 tests/macos_visibility.py
+python3 tests/joliet_parents.py
 python3 tests/udf_append_workflow.py
 ```
 
