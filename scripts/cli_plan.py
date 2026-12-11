@@ -9,9 +9,9 @@ import stat
 from tempfile import TemporaryDirectory, mkdtemp
 
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, FixtureChanged, make_disc, read_disc
-from iso9660 import BLOCK
+from iso9660 import BLOCK, DirectoryLimitExceeded
 from joliet_names import JolietNameError, check_name, path_key, validate_names
-from session_image import APPEND_VOLUME_ID
+from session_image import APPEND_VOLUME_ID, MAX_DIRECTORY_BLOCKS
 
 
 SCHEMA_VERSION = 1
@@ -85,6 +85,8 @@ def input_manifest(paths, original, *, check_capacity=None):
             visit(source, source.name)
         if not files and not (directories - original.keys()):
             raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
+        if 1 + len(directories | {path for path, entry in original.items() if entry.directory}) > MAX_DIRECTORY_BLOCKS:
+            raise DirectoryLimitExceeded(f"The combined tree exceeds the {MAX_DIRECTORY_BLOCKS:,}-block directory limit.")
         if check_capacity is not None:
             check_capacity(payload_blocks(files))
         for file in files.values():

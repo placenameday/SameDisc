@@ -19,6 +19,10 @@ class UnsupportedFilesystem(InvalidImage):
     pass
 
 
+class DirectoryLimitExceeded(InvalidImage):
+    reason = "DIRECTORY_LIMIT"
+
+
 def check_raw_header(sector, lba, mode):
     if len(sector) != RAW_BLOCK or sector[:12] != SYNC or sector[15] != mode:
         raise InvalidImage(f"LBA {lba}: not a complete raw Mode {mode} sector")
@@ -143,11 +147,13 @@ def tree(read, validate, descriptor, *, joliet, bias=0, max_directory_blocks=409
     while pending:
         path, directory, parent = pending.pop()
         directory_blocks += directory.blocks
-        if (directory.lba in visited or directory_blocks > max_directory_blocks or not directory.size
+        if (directory.lba in visited or not directory.size
                 or (directory.size % BLOCK and not allow_unpadded_directories)):
-            raise InvalidImage("repeated, invalid or oversized directory")
+            raise InvalidImage("repeated or invalid directory")
         visited.add(directory.lba)
         validate(directory.lba, directory.blocks)
+        if directory_blocks > max_directory_blocks:
+            raise DirectoryLimitExceeded(f"The directory tree exceeds the {max_directory_blocks:,}-block inspection limit.")
         specials = []
         for lba in range(directory.lba, directory.lba + directory.blocks):
             block = read(lba)
@@ -196,8 +202,10 @@ def hash_entry(read, entry):
 def verify_path_tables(read, descriptor, root, entries, *, joliet):
     expected = {"": root.lba, **{path: entry.lba for path, entry in entries.items() if entry.directory}}
     size = both(descriptor[132:140], 4)
-    if not 10 <= size <= 128 * BLOCK:
-        raise InvalidImage("invalid or oversized path table")
+    if size < 10:
+        raise InvalidImage("invalid path table size")
+    if size > 128 * BLOCK:
+        raise DirectoryLimitExceeded("The path table exceeds the 128-block inspection limit.")
     for field, order in ((140, "little"), (148, "big")):
         start = int.from_bytes(descriptor[field:field + 4], order)
         count = (size + BLOCK - 1) // BLOCK

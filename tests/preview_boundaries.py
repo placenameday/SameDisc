@@ -20,8 +20,9 @@ import cli
 import cli_plan
 import finder_view
 from append_image import build_append_image
+from disc_diagnostics import _probe_session
 from fixture_disc import NEXT_LBA, make_disc, read_disc
-from iso9660 import Entry
+from iso9660 import DirectoryLimitExceeded, Entry
 from joliet_names import JolietNameError
 
 
@@ -82,7 +83,7 @@ def check_devices():
     inspect_json(device_xml("<mediaIsBusy/>"), "DEVICE_BUSY")
     inspect_json(device_xml(PRESENT), "UNRECOGNIZED_DISC")
     inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="DVD-RW"/></mediaInfo>'), "UNSUPPORTED_MEDIA")
-    inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="CD-R"/><blank/></mediaInfo>'), "BLANK_DISC")
+    inspect_json(device_xml(PRESENT + '<mediaInfo><mediaType value="CD-R"/><blank/></mediaInfo>'), "NOT_BLANK_CD")
     inspect_json(device_xml(PRESENT + '<mediaInfo/>'), "BAD_DEVICE_RESPONSE")
     inspect_json(b'<?xml version="1.0"?><root>', "BAD_DEVICE_RESPONSE")
     report = inspect_json(device_xml(PRESENT + f"<mediaInfo>{MEDIUM}{TRACK}{IDENTITY}</mediaInfo>"),
@@ -107,8 +108,10 @@ def check_devices():
 
 
 def check_disc_failures():
-    readonly = device_xml(PRESENT + '<mediaInfo><mediaType value="CD-ROM"/></mediaInfo>')
-    assert "writable CD-R" in inspect_json(readonly, "READ_ONLY_MEDIA")["hint"]
+    readonly = device_xml(PRESENT + f'<mediaInfo><mediaType value="CD-ROM"/>{TRACK}</mediaInfo>')
+    with mock.patch.object(cd_device, "_whole_media_node", return_value=("disk4", "synthetic-readonly")):
+        report = inspect_json(readonly, "READ_ONLY_MEDIA", files_read=True, history=True)
+    assert "writable CD-R" in report["hint"] and report["history"][0]["files"] == 1
     ongoing = PRESENT + f"<mediaInfo>{MEDIUM}{TRACK}{IDENTITY}<appendable/>"
     full = device_xml(ongoing + '<freeSpace blockCount="0"/></mediaInfo>')
     report = inspect_json(full, "DISC_FULL", files_read=True)
@@ -192,6 +195,27 @@ def check_image_boundaries(work):
         else:
             raise AssertionError("input size changed after the capacity check")
     print("PASS core rejects conflicting names and boot records; fixture remains isolated from devices")
+
+
+def check_rock_ridge(work):
+    source = work / "data"
+    source.mkdir()
+    (source / "note.txt").write_bytes(b"fixture")
+    for option in ("-R", "--norock"):
+        image = work / f"{option}.iso"
+        subprocess.run(["xorriso", "-no_rc", "-as", "mkisofs", option, "-J", "-o", str(image), str(source)],
+                       check=True, capture_output=True)
+        with image.open("rb") as stream:
+            track = cd_device.Track(1, 1, 0, image.stat().st_size // BLOCK, 1, False, False, None)
+            report = _probe_session([track], track, stream.fileno(), BLOCK)
+            if option == "-R":
+                assert report["reason"] == "UNSUPPORTED_FORMAT" and "Rock Ridge/SUSP" in report["message"]
+            else:
+                assert report["reason"] is None and report["files"] == 1
+                with mock.patch("session_image.MAX_DIRECTORY_BLOCKS", 0):
+                    limited = _probe_session([track], track, stream.fileno(), BLOCK)
+                    assert limited["reason"] == DirectoryLimitExceeded.reason
+    print("PASS inspection distinguishes unsupported Rock Ridge and directory budget from readable ISO/Joliet")
 
 
 def check_finder_view(work):
@@ -281,5 +305,6 @@ if __name__ == "__main__":
     check_disc_failures()
     with TemporaryDirectory(prefix="samedisc-boundaries-") as directory:
         check_image_boundaries(Path(directory))
+        check_rock_ridge(Path(directory))
     with TemporaryDirectory(prefix="samedisc-finder-view-") as directory:
         check_finder_view(Path(directory))

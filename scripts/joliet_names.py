@@ -19,7 +19,7 @@ def path_key(path):
 def check_name(name):
     reserved = r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]"
     if (not name or len(name) > 64 or name.endswith((".", " "))
-            or re.search(r'[<>:"/\\|?*]', name) or re.search(r";[0-9]+$", name)
+            or re.search(r'[<>:"/\\|?*;]', name)
             or any(ord(char) > 0xFFFF or unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in name)
             or re.fullmatch(reserved, name.split(".")[0].rstrip(" "), re.IGNORECASE)):
         raise JolietNameError("UNSUPPORTED_NAME", "Joliet/Windows cannot safely preserve one of the names.")

@@ -6,9 +6,9 @@ import stat
 from cd_device import READ_ONLY_BLOCKS, DiscStatusError, blank_disc, current_disc, read_sector, write_blocker
 from cli_plan import MODE_NAMES
 from dedicated_cd import ReadbackError, data_source_track, prepare_source
-from iso9660 import BLOCK, InvalidImage, UnsupportedFilesystem
+from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem
 from joliet_names import JolietNameError
-from session_image import capture_session_metadata
+from session_image import UnsupportedRockRidge, capture_session_metadata
 
 
 def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
@@ -23,6 +23,10 @@ def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False):
         )
     except OSError:
         return {"reason": "DISC_READ_FAILED", "message": "The drive could not read this session's directory sectors."}
+    except DirectoryLimitExceeded as error:
+        return {"reason": error.reason, "message": str(error)}
+    except UnsupportedRockRidge as error:
+        return {"reason": "UNSUPPORTED_FORMAT", "message": str(error)}
     except (UnsupportedFilesystem, JolietNameError):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses directory features outside the supported format."}
     except InvalidImage:
@@ -48,10 +52,13 @@ def inspect_disc(*, history=False, include_paths=False, accept_blank=False, allo
         if error.medium and disc["medium"] != error.medium:
             raise DiscStatusError("DISC_CHANGED", "The medium changed during inspection.")
         test_only = disc["medium"] == "DVD+R"
-        return {"status": "inspected", "drive": disc["drive"]["model"], "medium": disc["medium"],
-                "recorded_sessions": 0, "recorded_blocks": 0, "files": 0, "blank": True, "appendable": not test_only,
-                "reason": "DVD_PLUS_R_TEST_ONLY" if test_only else None,
-                "free_blocks": disc["free_blocks"], "next_writable_lba": 0}
+        report = {"status": "inspected", "drive": disc["drive"]["model"], "medium": disc["medium"],
+                  "recorded_sessions": 0, "recorded_blocks": 0, "files": 0, "blank": True, "appendable": not test_only,
+                  "reason": "DVD_PLUS_R_TEST_ONLY" if test_only else None,
+                  "free_blocks": disc["free_blocks"], "next_writable_lba": 0}
+        if history:
+            report["history"] = []
+        return report
     media, tracks, _ = snapshot
     recorded = sorted({track.session: track for track in tracks if not track.blank}.values(),
                       key=lambda track: track.session)

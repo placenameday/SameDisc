@@ -52,6 +52,7 @@ class FileDrive:
         self.appended = None
         self.identity = "synthetic CD-01 test identity"
         self.device = "disk4"
+        self.read_only = False
         self.ejected = False
         self.fail_write = False
         self.exit_code = 0
@@ -59,12 +60,18 @@ class FileDrive:
         self.corrupt_original = False
         self.writes = 0
 
-    def snapshot(self):
+    def snapshot(self, *, allow_read_only=False):
         if self.ejected:
             raise DiscStatusError("NO_DISC", "Reinsert the test disc.")
         tracks = [self.base]
         if self.appended is not None:
             tracks.append(Track(2, 2, NEXT_LBA, len(self.appended) // BLOCK, 1, False, False, None))
+        if self.read_only:
+            if not allow_read_only:
+                raise DiscStatusError("READ_ONLY_MEDIA", "The test disc is finalized.")
+            return {"medium": "CD-ROM", "whole_disk": self.device, "reported_block_bytes": 2352,
+                    "drive": {"model": "Test Optical Drive", "bus": "USB"}, "appendable": False,
+                    "free_blocks": 0, "nwa": [], "recorded_sessions": len(tracks)}, tracks, self.identity
         nwa = NEXT_LBA if self.appended is None else NEXT_LBA + 8000
         free = FREE_BLOCKS if self.appended is None else FREE_BLOCKS - 8000
         tracks.append(Track(len(tracks) + 1, len(tracks) + 1, nwa, free, 15, True, False, nwa))
@@ -74,7 +81,7 @@ class FileDrive:
 
     @contextmanager
     def read_track(self, snapshot, track, blocks):
-        assert snapshot == self.snapshot()
+        assert snapshot == self.snapshot(allow_read_only=True)
         image = self.source if track.session == 1 else self.appended
         assert image is not None and blocks * BLOCK <= len(image)
 
@@ -223,6 +230,13 @@ def workflow(work, fixture, *, uncertain=False, abort_before_write=False, native
         assert write_worker.latest_write()["status"] == "verified"
         drive.identity = original_identity
         assert physical.verify_plan(path)["status"] == "verified"
+        drive.read_only = True
+        checked = physical.verify_plan(path)
+        assert checked["status"] == "verified" and not checked["appendable"] and checked["next_lba"] is None
+        drive.identity = None
+        assert physical.verify_plan(path)["reason"] == "DISC_CHANGED"
+        drive.read_only = False
+        drive.identity = original_identity
         drive.corrupt = True
         assert physical.verify_plan(path)["status"] == "verify_failed"
         drive.corrupt = False
@@ -641,7 +655,7 @@ def test_default_burn(work):
         assert drive.writes == 1 and args == ["/usr/sbin/diskutil", "unmountDisk", "/dev/disk4"], args
         return subprocess.CompletedProcess(args, 0, b"", b"")
 
-    def snapshot():
+    def snapshot(*, allow_read_only=False):
         if drive.writes == 0:
             raise DiscStatusError("BLANK_DISC", "The test disc is blank.")
         return drive.snapshot()

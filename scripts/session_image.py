@@ -1,5 +1,6 @@
 """Build and verify a local append image from inspected session metadata."""
 
+from bisect import bisect_left
 from collections import Counter
 from functools import lru_cache
 from hashlib import file_digest, sha256
@@ -16,6 +17,11 @@ from joliet_names import check_name, validate_names
 
 
 APPEND_VOLUME_ID = "SAMEDISC"
+MAX_DIRECTORY_BLOCKS = 4096
+
+
+class UnsupportedRockRidge(UnsupportedFilesystem):
+    pass
 
 
 def validate_range(lba, count, ranges):
@@ -28,9 +34,9 @@ def read_trees(read, validate, start, *, allow_unpadded_directories=False):
     if not joliet:
         raise UnsupportedFilesystem("missing Joliet descriptor")
     supplementary = joliet[max(joliet)]
-    iso_root, primary_entries = tree(read, validate, iso, joliet=False, max_directory_blocks=128,
+    iso_root, primary_entries = tree(read, validate, iso, joliet=False, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
                                      allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
-    joliet_root, joliet_entries = tree(read, validate, supplementary, joliet=True, max_directory_blocks=128,
+    joliet_root, joliet_entries = tree(read, validate, supplementary, joliet=True, max_directory_blocks=MAX_DIRECTORY_BLOCKS,
                                       allow_unpadded_directories=allow_unpadded_directories, reject_hidden=True)
     verify_path_tables(read, iso, iso_root, primary_entries, joliet=False)
     verify_path_tables(read, supplementary, joliet_root, joliet_entries, joliet=True)
@@ -73,16 +79,24 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
                 raise UnsupportedFilesystem("UDF and UDF bridge discs are outside the DVD-R append format")
             if block[1:7] != b"CD001\x01":
                 break
-    _, iso, joliet = read_trees(read, validate, source.start, allow_unpadded_directories=source.mode == 2)
+    (iso_root, _), iso, joliet = read_trees(read, validate, source.start, allow_unpadded_directories=source.mode == 2)
+    block = read(iso_root.lba)
+    root_record = block[:block[0]]
+    # SUSP advertises itself in the ISO root's self record, sometimes after the XA fields.
+    if any(root_record[offset:offset + 6] == b"SP\x07\x01\xbe\xef" for offset in (34, 48)):
+        raise UnsupportedRockRidge("Rock Ridge/SUSP metadata cannot be safely imported for appending.")
     validate_names(joliet)
     if payload_extents(iso) != payload_extents(joliet):
         raise InvalidImage("the original ISO and Joliet reference different file data")
     if expected_files is not None and sum(not entry.directory for entry in joliet.values()) != expected_files:
         raise InvalidImage(f"unexpected number of files in session {source_session}")
+    metadata_lbas = sorted(metadata)
     for entries in (iso, joliet):
         for entry in entries.values():
-            if not entry.directory and any(entry.lba <= lba < entry.lba + entry.blocks for lba in metadata):
-                raise InvalidImage("a captured metadata block overlaps a file extent")
+            if not entry.directory and entry.blocks:
+                index = bisect_left(metadata_lbas, entry.lba)
+                if index < len(metadata_lbas) and metadata_lbas[index] < entry.lba + entry.blocks:
+                    raise InvalidImage("a captured metadata block overlaps a file extent")
     if added_name is not None:
         check_name(added_name)
         validate_names([*joliet, added_name])

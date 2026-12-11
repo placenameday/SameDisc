@@ -41,7 +41,7 @@ samedisc inspect --history
 samedisc plan '/路径/会议 资料.pdf'
 ```
 
-`inspect` 只读检查盘面，`--history` 会逐段核对已录目录。`plan` 只准备镜像和计划，之后可从同一计划确认写入。盘上文件名只显示在交互终端的盘面视图。需要供脚本读取时，可用 `samedisc --json` 或 `samedisc inspect --json` 获取脱敏结果。
+`inspect` 只读检查盘面，空盘显示零区段及可用容量，`--history` 会逐段核对可读目录，包括可识别的只读数据盘。`plan` 只准备镜像和计划，之后可从同一计划确认写入。盘上文件名只显示在交互终端的盘面视图。需要供脚本读取时，可用 `samedisc --json` 或 `samedisc inspect --json` 获取脱敏结果。
 
 ## 单层 DVD-R 实验支持
 
@@ -82,8 +82,9 @@ samedisc plan '/路径/会议 资料.pdf'
 | 所选文件无法使用 | 显示问题，回到文件选择 | 文件找不到时重新拖入。同名或不兼容的文件可改名后再选 |
 | 光驱报告坏轨、目录无法验证或扇区读出失败 | 停止写入，可以检查各已写会话的目录 | 运行 `./samedisc inspect --history`，找出仍能读出目录的旧会话 |
 | 光驱忙碌、等待读回或写入结果不明 | 保留写入记录和已验证镜像，通过原计划读回复查 | 等光驱空闲后运行 `./samedisc verify --plan PLAN_PATH` |
+| 光盘卸载后，写入尚未开始即中止 | 核对原盘并尝试恢复挂载，报告恢复结果 | 若系统无法恢复，可在磁盘工具中重新挂载已确认的原盘 |
 
-`inspect --history` 只报告区段、目录验证状态和文件数量。目录读得出时，文件内容仍应单独核对。`--json` 在可处理的异常中提供 `reason` 和 `hint`，空间不足时还提供 `required_blocks` 和 `free_blocks`。脚本可根据 `status` 区分 `verified` 和 `awaiting_readback`，后者退出状态为 1，并附上只读复查命令。
+`inspect --history` 只报告区段、目录验证状态和文件数量。`verify --plan` 按原计划校验指定区段，即使盘已封盘、写满或后来继续追加。校验结果另带盘面可写状态。`--json` 在可处理的异常中提供 `reason` 和 `hint`，容量不足时还提供 `required_blocks` 和 `free_blocks`。已拒绝、写入未开始、读回待定或校验失败的作业结果均使用非零退出码，主动取消仍正常退出。
 
 ## 开发与测试
 

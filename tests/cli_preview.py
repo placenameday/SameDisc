@@ -21,6 +21,7 @@ from cli import confirm_write, emit, emit_disc
 from cli import main as cli_main
 from cli_plan import CliError, ensure_space, input_manifest
 from fixture_disc import read_disc
+from iso9660 import DirectoryLimitExceeded
 from terminal_ui import ProgressLine, Terminal
 
 
@@ -80,6 +81,13 @@ def check_rejections(work):
     note.write_bytes(b"conflicts with the synthetic disc")
     conflict = cli(work, "plan", "--fixture", "nero", str(note), reason="NAME_CONFLICT")
     assert note.name in conflict["message"] and str(note) not in conflict["message"]
+    file = work / "report;draft.txt"
+    file.touch()
+    folder = work / "folder;draft"
+    folder.mkdir()
+    for selected in (file, folder):
+        report = cli(work, "plan", "--fixture", "nero", str(selected), reason="UNSUPPORTED_NAME")
+        assert selected.name in report["message"] and str(selected) not in report["message"]
     unsupported = work / "名称😀.txt"
     unsupported.touch()
     bad_name = cli(work, "plan", "--fixture", "windows", str(unsupported), reason="UNSUPPORTED_NAME")
@@ -113,6 +121,26 @@ def check_rejections(work):
     plan.write_text("{", encoding="utf-8")
     cli(work, "build", "--plan", str(plan), reason="INVALID_PLAN")
     print("PASS collisions, unsupported paths, physical commands unavailable, changed inputs/source, malformed plans")
+
+
+def check_directory_budget(work):
+    source = work / "directory-tree"
+    source.mkdir()
+    for number in range(150):
+        folder = source / str(number)
+        folder.mkdir()
+        (folder / "small.txt").write_bytes(b"fixture")
+    plan = cli(work, "plan", "--fixture", "nero", str(source))
+    assert cli(work, "build", "--plan", plan["plan_path"])["status"] == "verified"
+    with (mock.patch("cli_plan.MAX_DIRECTORY_BLOCKS", 128),
+          mock.patch("cli_plan.file_state", side_effect=AssertionError("preflight must precede payload reads"))):
+        try:
+            input_manifest([source], {})
+        except DirectoryLimitExceeded as error:
+            assert error.reason == "DIRECTORY_LIMIT"
+        else:
+            raise AssertionError("directory resource preflight failed to reject the oversized tree")
+    print("PASS 150 subfolders build and an over-budget selection is rejected before hashing files")
 
 
 def check_bundle(work):
@@ -322,6 +350,22 @@ def check_review_and_results():
     print("PASS review, success and failure use semantic symbols, color and narrow-terminal wrapping")
 
 
+def check_background_exit_status():
+    for status, reason, code in (("rejected", "UNMOUNT_FAILED", 1),
+                                 ("not_written", "DISC_CHANGED", 1),
+                                 ("cancelled", None, 0)):
+        result = {"status": status, "reason": reason, "message": "Synthetic worker result"}
+        for name, args in (("cli.run_burn", ["burn", "fixture.txt"]),
+                           ("physical.append_once", ["append", "--plan", "ready.json"]),
+                           ("write_worker.latest_write", ["status"])):
+            with (mock.patch(name, return_value=result),
+                  mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
+                  redirect_stdout(StringIO()) as output):
+                assert cli_main([*args, "--json"]) == code
+            assert json.loads(output.getvalue())["status"] == status
+    print("PASS CLI reports nonzero exit status for rejected or unstarted background writes")
+
+
 def check_capacity_retry():
     class Console(StringIO):
         def isatty(self):
@@ -437,11 +481,14 @@ if __name__ == "__main__":
             check_build(Path(folder), fixture_name, mode)
     with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
         check_rejections(Path(folder))
+    with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
+        check_directory_budget(Path(folder))
     with TemporaryDirectory(prefix="samedisc-bundle-test-") as folder:
         check_bundle(Path(folder))
     check_terminal_output()
     check_disc_display()
     check_review_and_results()
+    check_background_exit_status()
     check_capacity_retry()
     with TemporaryDirectory(prefix="samedisc-cli-test-") as folder:
         check_interactive_recovery(Path(folder))

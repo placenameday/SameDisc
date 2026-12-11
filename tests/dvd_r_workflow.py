@@ -2,6 +2,7 @@
 """Use sparse files and mocked macOS commands to exercise the DVD-R workflow."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 import os
@@ -171,7 +172,9 @@ def check_workflow(work):
           mock.patch("subprocess.check_output", return_value=b"1 vendor Test Optical RR02 USB Unsupported\n"),
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
           mock.patch("cli.confirm_write", approve)):
-        assert run_cli("inspect", status_code=1, reason="BLANK_DISC")["medium"] == "DVD-R"
+        blank = run_cli("inspect", "--history")
+        assert blank["medium"] == "DVD-R" and blank["blank"] and blank["history"] == []
+        assert blank["free_blocks"] == drive.free_blocks and run_cli()["free_blocks"] == blank["free_blocks"]
         report, prompt = browse("\n")
         assert "Ready for first write · DVD-R · 0 sessions · 0 files" in report
         assert "Drag files" in prompt and run_cli()["recorded_sessions"] == 0
@@ -210,6 +213,8 @@ def check_workflow(work):
 
         drive.closed = True
         assert not run_cli("inspect", reason="DISC_CLOSED")["appendable"]
+        readback = run_cli("verify", "--plan", first_path)
+        assert readback["status"] == "verified" and readback["session"] == 1 and not readback["appendable"]
         report, prompt = browse("\n")
         assert "Closed disc" in report and "ascii.txt" in report and "Drag files" not in prompt
         drive.closed = False
@@ -218,6 +223,7 @@ def check_workflow(work):
         drive.damaged = False
         drive.free_override = 0
         run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="DISC_FULL")
+        assert run_cli("verify", "--plan", first_path)["free_blocks"] == 0
         drive.free_override = 1000
         run_cli("plan", "--test-disc", *second.iterdir(), status_code=1, reason="INSUFFICIENT_SPACE")
         drive.free_override = None
@@ -250,6 +256,13 @@ def check_workflow(work):
         plan = run_cli("plan", "--test-disc", *second.iterdir())
         path = Path(plan["plan_path"])
         assert plan["target_lba"] == drive.addresses[1] and plan["target_session"] == 2
+        media, tracks, identity = cd_device.current_disc()
+        mismatched = (media, [replace(tracks[0], blocks=tracks[0].blocks + 1), *tracks[1:]], identity)
+        with (mock.patch("physical.current_disc", return_value=mismatched),
+              mock.patch("dedicated_cd._read_track", side_effect=AssertionError("mismatched disc was read"))):
+            report = physical._readback_status(path, physical._load_ready(path), native_exit=0,
+                                              write_reason=None, progress=mock.Mock())
+        assert report["status"] == "verify_failed" and report["reason"] == "SESSION_GEOMETRY_MISMATCH"
 
         def replace_disc(_):
             drive.insertion += 1
@@ -260,7 +273,23 @@ def check_workflow(work):
         drive.insertion -= 1
         approve.side_effect = None
         assert len(drive.write_hashes) == 1
-        result = run_cli("append", "--plan", path)
+        pending_ranges = []
+
+        def delay_track_registration(*args, **kwargs):
+            original = drive.ranges
+            process = drive.popen(*args, **kwargs)
+            pending_ranges.extend(drive.ranges)
+            drive.ranges = original
+            return process
+
+        def publish_tracks(_):
+            assert pending_ranges
+            drive.ranges = pending_ranges
+
+        with (mock.patch("subprocess.Popen", side_effect=delay_track_registration),
+              mock.patch("physical.sleep", side_effect=publish_tracks) as wait):
+            result = run_cli("append", "--plan", path)
+        wait.assert_called_once()
         assert result["status"] == "verified" and result["files"] == 6
         assert result["image_sha256"] == plan["image_sha256"] == drive.write_hashes[1]
         run_cli("append", "--plan", path, status_code=1, reason="ATTEMPT_EXISTS")
@@ -296,12 +325,50 @@ def check_workflow(work):
         assert report["appendable"] and report["next_writable_lba"] == drive.addresses[3]
         assert [row["files"] for row in report["history"]] == [4, 6, 7]
         assert len(drive.write_hashes) == 3
+        assert run_cli("verify", "--plan", first_path)["session"] == 1
+        assert run_cli("verify", "--plan", path)["session"] == 2
+
+        never_written = work / "never-written.txt"
+        never_written.write_bytes(b"Unwritten synthetic test file")
+        for case in ("restored", "failed", "disc_unconfirmed"):
+            ready = Path(run_cli("plan", never_written)["plan_path"])
+            drive_commands = []
+            original_insertion = drive.insertion
+
+            def interrupt_before_write(args, **kwargs):
+                if args[:2] == ["/usr/sbin/diskutil", "unmountDisk"]:
+                    drive_commands.append("unmount")
+                    if case == "disc_unconfirmed":
+                        drive.insertion += 1
+                    else:
+                        image = ready.parent / physical.IMAGE_NAME
+                        with image.open("r+b") as stream:
+                            stream.write(b"X")
+                if args[:2] == ["/usr/sbin/diskutil", "mountDisk"]:
+                    drive_commands.append("mount")
+                    if case == "failed":
+                        raise subprocess.CalledProcessError(1, args)
+                    return subprocess.CompletedProcess(args, 0, b"", b"")
+                return drive.run(args, **kwargs)
+
+            reason = "DISC_CHANGED" if case == "disc_unconfirmed" else "IMAGE_MISMATCH"
+            with mock.patch("subprocess.run", side_effect=interrupt_before_write):
+                failed = run_cli("append", "--plan", ready, status_code=1, reason=reason)
+            assert failed["status"] == "not_written" and failed["mount_recovery"] == case
+            assert drive_commands == (["unmount"] if case == "disc_unconfirmed" else ["unmount", "mount"])
+            assert len(drive.write_hashes) == 3
+            drive.insertion = original_insertion
+            if case != "disc_unconfirmed":
+                assert run_cli("verify", "--plan", ready, status_code=1, reason=reason)["mount_recovery"] == case
+                run_cli("append", "--plan", ready, status_code=1, reason="ATTEMPT_EXISTS")
 
         drive.medium = "DVD-R DL"
         run_cli("inspect", status_code=1, reason="UNSUPPORTED_MEDIA")
         drive.medium = "DVD-ROM"
-        run_cli("inspect", status_code=1, reason="READ_ONLY_MEDIA")
         drive.closed = True
+        report = run_cli("inspect", "--history", reason="READ_ONLY_MEDIA")
+        assert [row["files"] for row in report["history"]] == [4, 6, 7] and not report["appendable"]
+        assert run_cli("verify", "--plan", path)["session"] == 2
         report, prompt = browse(shlex.quote(str(third)) + "\n")
         assert "DVD-ROM" in report and "read-only media" in report and third.name in report
         assert "Drag files" not in prompt and len(drive.write_hashes) == 3
@@ -329,6 +396,7 @@ def check_plus_workflow(work):
         report = run_cli(reason="DVD_PLUS_R_TEST_ONLY")
         assert report["medium"] == "DVD+R" and report["blank"] and not report["appendable"]
         assert report["free_blocks"] == 2_295_104 and report["next_writable_lba"] == 0
+        assert run_cli("inspect", "--history", reason="DVD_PLUS_R_TEST_ONLY")["history"] == []
         run_cli(payload, status_code=1, reason="BLANK_DISC")
         drive.profile = 26
         report = run_cli("plan", "--blank-test-disc", status_code=1, reason="UNSUPPORTED_MEDIA")

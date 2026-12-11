@@ -16,7 +16,7 @@ from cd_device import DiscStatusError
 from cli_plan import CliError, MODE_NAMES, SCHEMA_VERSION, build_plan, create_plan
 from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
-from iso9660 import BLOCK, InvalidImage
+from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage
 from joliet_names import JolietNameError
 from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
@@ -31,6 +31,7 @@ SELECTION_HINTS = {
     "INPUT_CHANGED": "Select the current files and try again.",
     "NAME_CONFLICT": "Rename the selected item or leave it out.",
     "UNSUPPORTED_NAME": "Rename the selected item or leave it out.",
+    "DIRECTORY_LIMIT": "Choose fewer files or folders, or use a new disc.",
     "FILE_TOO_LARGE": "Choose a smaller file or split it into parts under 4 GiB.",
     "NO_ADDITIONS": None,
     "INSUFFICIENT_SPACE": "Use less data or a new disc.",
@@ -157,7 +158,7 @@ def emit_disc(result, ui, *, compact=False):
     if listing := result.get("directory_listing"):
         ui.section("Files on disc")
         ui.directory(listing)
-    if "history" in result:
+    if result.get("history"):
         ui.section("Session history")
         ui.rows(*[(f"Session {session['session']}", session.get("message") or f"{session['files']} files checked")
                   for session in result["history"]])
@@ -236,6 +237,11 @@ def emit(result, json_output, *, compact=False):
         ui.rows(("Reason", result["reason"]))
         if hint:
             ui.line("   " + hint)
+        mount = {"restored": "The disc was mounted again.",
+                 "failed": "macOS could not remount the disc. Mount it again in Disk Utility.",
+                 "disc_unconfirmed": "SameDisc could not reidentify the original disc to remount it."}
+        if recovery := mount.get(result.get("mount_recovery")):
+            ui.line("   " + recovery)
     elif result["status"] == "write_in_progress":
         ui = Terminal(sys.stdout)
         ui.heading("Drive busy")
@@ -253,7 +259,10 @@ def emit(result, json_output, *, compact=False):
         if "elapsed_seconds" in result:
             details.append(elapsed_time(result["elapsed_seconds"]))
         details.append(f"{result['files']} {'file' if result['files'] == 1 else 'files'} on disc")
-        details.append(f"{byte_size(result['free_blocks'] * BLOCK)} writable")
+        if result.get("appendable", True) and result.get("free_blocks") is not None:
+            details.append(f"{byte_size(result['free_blocks'] * BLOCK)} writable")
+        elif result.get("appendable") is False:
+            details.append("Disc not writable")
         ui.status("Verified", details=details)
         if result.get("status_update_pending"):
             ui.details("Could not save the verified result for samedisc status.")
@@ -381,7 +390,7 @@ def burn_interactively(paths=None):
         review_started = False
         try:
             return run_burn(paths, confirm=review)
-        except (CliError, DiscStatusError) as error:
+        except (CliError, DiscStatusError, DirectoryLimitExceeded) as error:
             can_recheck = error.reason in MEDIA_RECHECK
             if review_started or (error.reason not in SELECTION_HINTS and not can_recheck):
                 raise
@@ -425,7 +434,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         emit({"status": "cancelled", "reason": "CANCELLED"}, json_output)
         return 130
-    except (CliError, DiscStatusError, JolietNameError) as error:
+    except (CliError, DiscStatusError, JolietNameError, DirectoryLimitExceeded) as error:
         emit_rejection(error, json_output)
         return 2 if error.reason == "USAGE" else 1
     except (InvalidImage, OSError, subprocess.SubprocessError, ParseError,
@@ -443,7 +452,8 @@ def main(argv=None):
     if result is None:
         return 0
     emit(result, json_output)
-    return 1 if result["status"] in ("awaiting_readback", "verify_failed", "write_unknown", "not_written", "write_in_progress") else 0
+    return 1 if result["status"] in ("rejected", "awaiting_readback", "verify_failed", "write_unknown",
+                                     "not_written", "write_in_progress") else 0
 
 
 def execute_command(args):
@@ -452,7 +462,8 @@ def execute_command(args):
             return burn_interactively(args.paths)
         return run_burn(args.paths)
     if args.command == "inspect":
-        return inspect_fixture(args.fixture) if args.fixture else inspect_disc(history=args.history)
+        return inspect_fixture(args.fixture) if args.fixture else inspect_disc(
+            history=args.history, accept_blank=True, allow_read_only=True)
     if args.command == "plan":
         if args.blank_test_disc:
             if args.paths:

@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+import errno
 import fcntl
 from hashlib import sha256
 import os
@@ -24,7 +25,9 @@ from cli_plan import (
     SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
-from dedicated_cd import ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, verify_written
+from dedicated_cd import (
+    ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, readback_tracks, verify_written,
+)
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
 from progress_eta import ReadbackProgress
@@ -247,7 +250,7 @@ def burn_selected(paths, confirm, *, preparing=None):
         except (KeyboardInterrupt, CliError, InvalidImage, OSError, subprocess.SubprocessError):
             _discard_unstarted(path, prepared)
             raise
-        if result["status"] in ("cancelled", "rejected") and _discard_unstarted(path, prepared):
+        if result["status"] in ("cancelled", "rejected", "not_written") and _discard_unstarted(path, prepared):
             result.pop("plan_path")
         return result
 
@@ -503,11 +506,11 @@ def _discard_unstarted(plan_path, plan):
     return True
 
 
-def _record_outcome(plan, *, burn_started, native_exit=None, reason=None):
+def _record_outcome(plan, *, burn_started, native_exit=None, reason=None, mount_recovery=None):
     try:
         write_plan(_attempt_path(plan).with_suffix(".outcome.json"),
                    {"plan_id": plan["plan_id"], "burn_started": burn_started,
-                    "native_exit": native_exit, "reason": reason}, durable=True)
+                    "native_exit": native_exit, "reason": reason, "mount_recovery": mount_recovery}, durable=True)
     except (OSError, CliError):
         # The durable attempt claim is enough to prevent a second write. Readback can still settle the outcome.
         return
@@ -539,14 +542,20 @@ def _write_confirmed(plan_path, plan, lock_fd, display, *, wait_for_disc):
     disc = plan["disc"]
     display.show("Preparing the drive")
     _ensure_one_usb_drive(disc)
-    if plan["kind"] not in FIRST_KINDS:
+    unmounted = plan["kind"] not in FIRST_KINDS
+    if unmounted:
         try:
             subprocess.run(["/usr/sbin/diskutil", "unmountDisk", "/dev/" + disc["device"]],
                            capture_output=True, check=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as error:
             raise CliError("UNMOUNT_FAILED", "macOS could not unmount the approved disc for writing.") from error
-    _require_same_disc(disc)
-    result = _attempt_write(image, plan_path, plan, lock_fd, display)
+    try:
+        _require_same_disc(disc)
+    except (CliError, InvalidImage, OSError) as error:
+        if not unmounted:
+            raise
+        return _prewrite_failure(plan_path, plan, error, unmounted=True)
+    result = _attempt_write(image, plan_path, plan, lock_fd, display, unmounted=unmounted)
     if wait_for_disc and result["status"] == "awaiting_readback":
         display.show("Waiting for disc")
         deadline = monotonic() + READBACK_GRACE_SECONDS
@@ -557,21 +566,45 @@ def _write_confirmed(plan_path, plan, lock_fd, display, *, wait_for_disc):
     return result
 
 
-def _attempt_write(image, plan_path, plan, lock_fd, progress):
+def _prewrite_failure(plan_path, plan, error, *, unmounted, claimed=False):
+    reason = getattr(error, "reason", None)
+    if reason is None:
+        reason = "WORKSPACE_FULL" if isinstance(error, OSError) and error.errno == errno.ENOSPC else "IMAGE_UNAVAILABLE"
+    result = {"status": "not_written", "reason": reason, "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
+    if unmounted:
+        disc = plan["disc"]
+        try:
+            _require_same_disc(disc)
+        except (CliError, InvalidImage, OSError):
+            result["mount_recovery"] = "disc_unconfirmed"
+        else:
+            try:
+                subprocess.run(["/usr/sbin/diskutil", "mountDisk", "/dev/" + disc["device"]],
+                               capture_output=True, check=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                result["mount_recovery"] = "failed"
+            else:
+                result["mount_recovery"] = "restored"
+    if claimed:
+        _record_outcome(plan, burn_started=False, reason=reason, mount_recovery=result.get("mount_recovery"))
+    return result
+
+
+def _attempt_write(image, plan_path, plan, lock_fd, progress, *, unmounted=False):
     try:
         write_plan(_attempt_path(plan), {"plan_id": plan["plan_id"],
                                          "attempted_at": datetime.now(timezone.utc).isoformat()}, durable=True)
     except FileExistsError:
-        _ensure_unused(plan)
-        raise
+        error = CliError("ATTEMPT_EXISTS", "A write was already attempted for this plan. Use verify --plan to check the disc.")
+        return _prewrite_failure(plan_path, plan, error, unmounted=unmounted)
+    except (CliError, OSError) as error:
+        return _prewrite_failure(plan_path, plan, error, unmounted=unmounted)
     try:
         _require_same_disc(plan["disc"])
         if file_state(image, private=True) != (plan["image_blocks"] * BLOCK, plan["image_sha256"]):
             raise CliError("IMAGE_MISMATCH", "The approved image changed immediately before writing.")
-    except (CliError, DiscStatusError, OSError) as error:
-        reason = getattr(error, "reason", "IMAGE_UNAVAILABLE")
-        _record_outcome(plan, burn_started=False, reason=reason)
-        return {"status": "not_written", "reason": reason, "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
+    except (CliError, InvalidImage, OSError) as error:
+        return _prewrite_failure(plan_path, plan, error, unmounted=unmounted, claimed=True)
     try:
         native_exit = _burn_image(image, lock_fd, progress).returncode
     except (OSError, subprocess.SubprocessError):
@@ -581,7 +614,7 @@ def _attempt_write(image, plan_path, plan, lock_fd, progress):
     return _readback_status(plan_path, plan, native_exit=native_exit, write_reason=reason, progress=progress)
 
 
-def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
+def _readback_status(plan_path, plan, *, native_exit, write_reason, progress, historical=False):
     write_reported = native_exit == 0
     expected = plan["disc"]
     context = {"plan_path": str(plan_path), "plan_id": plan["plan_id"], "native_exit": native_exit,
@@ -599,21 +632,25 @@ def _readback_status(plan_path, plan, *, native_exit, write_reason, progress):
             last_percent = percent
 
     try:
-        snapshot = current_disc(allow_dvd_plus=True) if expected["medium"] == "DVD+R" else current_disc()
+        options = {"allow_dvd_plus": True} if expected["medium"] == "DVD+R" else {}
+        if historical:
+            options["allow_read_only"] = True
+        snapshot = current_disc(**options)
     except DiscStatusError as error:
         status = ("write_unknown" if not write_reported else
                   "awaiting_readback" if error.reason in MEDIA_SETTLING else "verify_failed")
         return {**context, "status": status, "reason": error.reason}
     try:
-        media = snapshot[0]
-        if media["appendable"] and media["recorded_sessions"] == expected["session"] and binding(snapshot) == expected:
+        _, later = readback_tracks(snapshot, expected, historical=historical)
+        if not later:
             status = "awaiting_readback" if write_reported else "write_unknown"
             return {**context, "status": status, "reason": "SESSION_NOT_VISIBLE"}
         progress.show("Reading back", 0)
         checked = verify_written(snapshot, expected, plan["image_blocks"], plan["image_sha256"],
                                  check_fixture=plan["kind"] in (PLAN_KIND, FIRST_PLAN_KIND),
                                  source_metadata_sha256=plan.get("source_metadata_sha256"),
-                                 progress=read_progress, checking_directory=lambda: progress.show("Checking the directory"))
+                                 progress=read_progress, checking_directory=lambda: progress.show("Checking the directory"),
+                                 historical=historical)
     except (CliError, InvalidImage, OSError) as error:
         status = "verify_failed" if write_reported else "write_unknown"
         reason = (error.reason if isinstance(error, (CliError, DiscStatusError, ReadbackError)) else
@@ -644,12 +681,15 @@ def verify_plan(plan_path, *, progress=None):
             if not isinstance(outcome, dict) or (outcome and outcome.get("plan_id") != plan["plan_id"]):
                 raise CliError("INVALID_PLAN", "The recorded outcome does not match this plan.")
             if outcome.get("burn_started") is False:
-                return {**context, "status": "not_written", "reason": outcome.get("reason")}
+                result = {**context, "status": "not_written", "reason": outcome.get("reason")}
+                if outcome.get("mount_recovery"):
+                    result["mount_recovery"] = outcome["mount_recovery"]
+                return result
             native_exit = 0 if outcome.get("tool_completed") is True else outcome.get("native_exit")
             if native_exit is not None and type(native_exit) is not int:
                 raise CliError("INVALID_PLAN", "The recorded native write result is invalid.")
             result = _readback_status(plan_path, plan, native_exit=native_exit, write_reason=outcome.get("reason"),
-                                      progress=ReadbackProgress(display))
+                                      progress=ReadbackProgress(display), historical=True)
             if result["status"] == "verified":
                 try:
                     record_verified_readback(result)

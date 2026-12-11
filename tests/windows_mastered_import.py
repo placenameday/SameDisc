@@ -49,7 +49,7 @@ def test(work, mode):
         )
         assert ranges == imported_ranges
         if mode == 2:
-            reject("strict ISO directory lengths", lambda: read_trees(read, validate, start), "oversized directory")
+            reject("strict ISO directory lengths", lambda: read_trees(read, validate, start), "invalid directory")
             sector = bytearray(read_raw(start + 16))
             reject("wrong XA address", lambda: mode2_form1_payload(sector, start + 17), "header address mismatch")
             sector[18] |= 0x20

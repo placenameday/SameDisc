@@ -254,10 +254,10 @@ def _current_disc(*, cd_only, allow_read_only, allow_dvd_plus):
     if not tracks:
         raise DiscStatusError("BAD_DEVICE_RESPONSE", "The optical drive did not report track geometry.")
     disc_id = None
-    if medium == "CD-R":
+    if medium in ("CD-R", "CD-ROM"):
         identity = media.find("discInfo/discInfoBlock/discIdentification")
         disc_id = identity.get("value") if identity is not None else None
-        if not disc_id:
+        if not disc_id and medium == "CD-R":
             raise DiscStatusError("DISC_ID_UNAVAILABLE", "The drive did not report a disc identity for verification.")
     appendable = medium in MEDIA_BLOCKS and media.find("appendable") is not None
     free = media.find("freeSpace")
