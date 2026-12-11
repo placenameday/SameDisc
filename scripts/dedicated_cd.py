@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+import errno
 from hashlib import sha256
 import os
 from pathlib import PurePosixPath
@@ -10,7 +11,7 @@ import stat
 
 from cd_device import DVD_CAPACITIES, MEDIA_BLOCKS, READ_ONLY_BLOCKS, DiscStatusError, current_disc, read_sector, write_blocker
 from check_cd01 import SESSIONS, initial_track
-from iso9660 import CD_DATA_PAYLOAD, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem, data_sector_reader, hash_entry
+from iso9660 import BLOCK, CD_DATA_PAYLOAD, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem, data_sector_reader, hash_entry
 from joliet_names import JolietNameError
 from session_image import UnsupportedHybridDVD, UnsupportedRockRidge, capture_session_metadata, validate_range
 from udf import MEDIA as UDF_MEDIA, is_udf_metadata
@@ -93,9 +94,14 @@ def _read_track(snapshot, track, blocks):
                 raise InvalidImage("expected a raw optical character device")
             _require_same_snapshot(snapshot)
 
-            def read_raw(lba):
-                validate_range(lba, 1, ranges)
-                return read_sector(fd, lba, block_bytes)
+            def read_raw(lba, count=1):
+                validate_range(lba, count, ranges)
+                try:
+                    return read_sector(fd, lba, block_bytes, count)
+                except OSError as error:
+                    if count == 1 or error.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        raise
+                    return b"".join(read_sector(fd, sector, block_bytes) for sector in range(lba, lba + count))
 
             yield read_raw
     except OSError:
@@ -143,6 +149,14 @@ def prepare_data_source(snapshot):
     return source, metadata, previous, old_ranges
 
 
+def _hash_dvd_file(read_raw, entry):
+    digest = sha256()
+    for offset in range(0, entry.blocks, 32):
+        data = read_raw(entry.lba + offset, min(32, entry.blocks - offset))
+        digest.update(data[:entry.size - offset * BLOCK])
+    return digest.hexdigest()
+
+
 def hash_source_files(snapshot, source, files):
     """Hash only the requested file extents using the track that recorded each one."""
     status, tracks, _ = snapshot
@@ -164,7 +178,10 @@ def hash_source_files(snapshot, source, files):
             with _read_track(snapshot, track, track.blocks) as read_raw:
                 read = data_sector_reader(read_raw, track.mode, status["reported_block_bytes"])
                 for entry in sorted(extents, key=lambda entry: entry.lba):
-                    digest = hash_entry(read, entry)
+                    if status["reported_block_bytes"] == BLOCK:
+                        digest = _hash_dvd_file(read_raw, entry)
+                    else:
+                        digest = hash_entry(read, entry)
                     hashes.update(dict.fromkeys(extents[entry], digest))
     except DiscStatusError:
         raise

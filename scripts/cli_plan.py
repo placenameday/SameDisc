@@ -51,10 +51,10 @@ def file_state(path, *, private=False, max_bytes=None):
     return before.st_size, digest
 
 
-def _hash_inputs(files):
+def _hash_inputs(files, *, max_bytes):
     for file in files.values():
         source = Path(file["path"])
-        size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
+        size, digest = file_state(source, max_bytes=max_bytes)
         if size != file["bytes"]:
             raise CliError("INPUT_CHANGED", f"{source.name!r} changed size during preparation.")
         file["sha256"] = digest
@@ -113,17 +113,17 @@ def input_manifest(paths, original, *, hash_original=None, check_capacity=None):
             raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
         if 1 + len(directories | {path for path, entry in original.items() if entry.directory}) > MAX_DIRECTORY_BLOCKS:
             raise DirectoryLimitExceeded(f"The combined tree exceeds the {MAX_DIRECTORY_BLOCKS:,}-block directory limit.")
+        if check_capacity is not None and (files or directories - original.keys()):
+            check_capacity(payload_blocks(files))
         if skipped:
             if hash_original is None:
                 raise InvalidImage("No verified reader for the existing file contents.")
-            _hash_inputs(skipped)
+            _hash_inputs(skipped, max_bytes=None)
             hashes = hash_original({target: original[target] for target in skipped})
             for target, file in skipped.items():
                 if hashes[target] != file["sha256"]:
                     raise _content_conflict(target)
-        if check_capacity is not None and (files or directories - original.keys()):
-            check_capacity(payload_blocks(files))
-        _hash_inputs(files)
+        _hash_inputs(files, max_bytes=MAX_ISO_FILE_BYTES)
     except (FileNotFoundError, PermissionError) as error:
         name = Path(error.filename).name if error.filename else source.name
         raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error

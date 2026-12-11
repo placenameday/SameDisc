@@ -61,9 +61,10 @@ def disk_info(device):
     return plistlib.loads(commands("/usr/sbin/diskutil", "info", "-plist", device))
 
 
-def read_sector(fd, lba, block_bytes):
-    sector = os.pread(fd, block_bytes, lba * block_bytes)
-    if len(sector) != block_bytes:
+def read_sector(fd, lba, block_bytes, count=1):
+    length = block_bytes * count
+    sector = os.pread(fd, length, lba * block_bytes)
+    if len(sector) != length:
         raise OSError(errno.EIO, "Short optical sector read")
     return sector
 

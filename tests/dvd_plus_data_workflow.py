@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise ordinary DVD+R continuation with synthetic ISO/Joliet sessions."""
 
+import errno
+import os
 from pathlib import Path
 import shlex
 from tempfile import TemporaryDirectory
@@ -17,7 +19,7 @@ def run(work):
     drive = FileDVD(work)
     drive.medium = "DVD+R"
     drive.status_label = "DVD+RW"  # drutil's XML label is ambiguous; the MMC profile is 27.
-    originals = {"记录/前一次.txt": b"existing data\n", "empty.txt": b""}
+    originals = {"记录/前一次.txt": b"D" * (70 * BLOCK + 7), "empty.txt": b""}
     source = work / "source"
     make_source(source, originals)
     first = work / "first.iso"
@@ -57,6 +59,21 @@ def run(work):
         assert report["appendable"] and report["medium"] == "DVD+R"
         assert report["history"][0]["filesystems"] == ["ISO9660", "Joliet"]
         assert report["files"] == len(originals) and report["next_writable_lba"] == drive.addresses[1]
+        # Hash an unchanged DVD file in bounded reads, including a partial last sector.
+        pread = os.pread
+        with mock.patch("os.pread", wraps=pread) as reads, mock.patch("cli_plan.MAX_ISO_FILE_BYTES", BLOCK):
+            assert run_cli("plan", source / "记录")["status"] == "no_changes"
+        assert [c.args[1] // BLOCK for c in reads.call_args_list if c.args[1] > BLOCK] == [32, 32, 7]
+
+        def one_sector(fd, size, offset):
+            if size > BLOCK:
+                raise OSError(errno.EINVAL, "simulated single-sector drive")
+            return pread(fd, size, offset)
+
+        with mock.patch("os.pread", side_effect=one_sector):
+            assert run_cli("plan", source / "记录")["status"] == "no_changes"
+        with mock.patch("os.pread", side_effect=lambda fd, size, pos: pread(fd, size, pos) if size == BLOCK else b""):
+            run_cli("plan", source / "记录", status_code=1, reason="DISC_READ_FAILED")
         run_cli("plan", "--test-disc", second, status_code=1, reason="UNVERIFIED_TEST_DISC")
         with changed_bytes(drive.disc, 17 * BLOCK + 88, b"BAD"):
             assert not run_cli("inspect", reason="UNSUPPORTED_FORMAT")["appendable"]
@@ -67,7 +84,8 @@ def run(work):
             assert not run_cli("inspect", reason="DIRECTORY_UNVERIFIED")["appendable"]
             run_cli(second, status_code=1, reason="DIRECTORY_UNVERIFIED")
         drive.free_override = 1024
-        run_cli("plan", second, status_code=1, reason="INSUFFICIENT_SPACE")
+        with mock.patch("physical.hash_source_files", side_effect=AssertionError("insufficient space before old reads")):
+            run_cli("plan", source / "记录", second, status_code=1, reason="INSUFFICIENT_SPACE")
         drive.free_override = None
         approve.assert_not_called()
         assert not drive.write_hashes
