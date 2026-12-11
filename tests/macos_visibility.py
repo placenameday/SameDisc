@@ -14,10 +14,7 @@ from offline_sessions import (
     make_source, read_image, reader, reject, run, verify, write_addon, write_initial,
 )
 from check_cd01 import verify_fixture
-
-
-# Disk Arbitration can queue image attach/detach requests for over 30 seconds.
-IMAGE_TIMEOUT = 120
+from dvd_udf_visibility_probe import IMAGE_TIMEOUT
 
 
 def expose_descriptors_at_zero(image, session_start):

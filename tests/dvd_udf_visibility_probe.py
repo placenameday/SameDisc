@@ -8,18 +8,20 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 BLOCK = 2048
+# Disk Arbitration can queue image attach/detach requests for over 30 seconds.
+IMAGE_TIMEOUT = 120
 LBA = (0, 7680, 12008)
 GROUPS = ({"first.txt": b"first", "原有.txt": b"original"}, {"新增.txt": b"second"}, {"third.txt": b"third"})
 
 
-def command(args):
-    return subprocess.run(args, capture_output=True, check=True, timeout=45).stdout
+def command(args, *, timeout=45):
+    return subprocess.run(args, capture_output=True, check=True, timeout=timeout).stdout
 
 
 @contextmanager
 def mount_image(image, mount):
     result = command(["diskutil", "image", "attach", "--readOnly", "--nobrowse", "--mountPoint",
-                      str(mount), "--plist", str(image)])
+                      str(mount), "--plist", str(image)], timeout=IMAGE_TIMEOUT)
     entity, = plistlib.loads(result)["system-entities"]
     device = "/dev/" + entity["dev-entry"].removeprefix("/dev/")
     info = plistlib.loads(command(["diskutil", "info", "-plist", device]))
@@ -30,7 +32,7 @@ def mount_image(image, mount):
             raise ValueError("expected read-only mount")
         yield info
     finally:
-        command(["hdiutil", "detach", device])
+        command(["hdiutil", "detach", device], timeout=IMAGE_TIMEOUT)
 
 
 def run_case(work, name, sessions):
