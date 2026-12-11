@@ -176,7 +176,8 @@ def run(work, *, nero=False, native_mount=False):
     selected = work / "selected"
     make_source(selected, ADDITIONS)
     (selected / "保留的空目录").mkdir()
-    final_file = work / "最后文件.txt"
+    repeated_folder = work / "source" / "原有"
+    final_file = repeated_folder / "最后文件.txt"
     final_file.write_bytes(b"Third UDF session.\n")
     paths = sorted(selected.iterdir())
     approve = mock.Mock(return_value=True)
@@ -208,9 +209,12 @@ def run(work, *, nero=False, native_mount=False):
             nero_layout(drive)
             assert run_cli("inspect")["appendable"]
             run_cli("plan", "--test-disc", final_file, status_code=1, reason="UNVERIFIED_TEST_DISC")
-        result = run_cli(final_file)
-        assert result["status"] == "verified" and result["session"] == 3
+        selection = (repeated_folder, work / "source" / "plain.txt")
+        result = run_cli(*selection)
+        assert result["status"] == "verified" and result["session"] == 3 and result["skipped_files"] == 3
         assert run_cli("verify", "--plan", result["plan_path"])["session"] == 3
+        repeated = run_cli(*selection)
+        assert repeated["status"] == "no_changes" and repeated["skipped_files"] == 4
         if not nero:
             assert run_cli("verify", "--plan", ready)["session"] == 2
         assert approve.call_count == len(drive.write_hashes) == 2
@@ -226,7 +230,7 @@ def run(work, *, nero=False, native_mount=False):
 
     first_files = {}
     expected_data = (ORIGINALS, ORIGINALS | ADDITIONS,
-                     ORIGINALS | ADDITIONS | {final_file.name: final_file.read_bytes()})
+                     ORIGINALS | ADDITIONS | {final_file.relative_to(work / "source").as_posix(): final_file.read_bytes()})
     for index, (start, end) in enumerate(drive.ranges):
         with reader(drive.disc, drive.ranges) as (read, _):
             files = assert_tree(read, start, end-start, drive.ranges[:index+1], expected_data[index])
