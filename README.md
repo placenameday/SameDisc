@@ -65,7 +65,7 @@ samedisc plan '/路径/会议 资料.pdf'
 
 在这种 UDF 盘上，文件名或文件夹名只用英文、数字等 Latin-1 字符时，最长 254 个字符。名称里有汉字时，整段名称用双字节保存，上限为 127 个字符，扩展名也算在内。超过上限会在准备刻录时提示改名。Joliet 盘的上限仍是 64 个字符。
 
-当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、带独立 Mac 目录的 HFS 混合盘、虚拟分区和其他 UDF 版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 在 Nero 写完第 8 段后又追加了第 9 段。Finder 自动挂载的 13 个文件全部通过内容校验，光盘仍可追加。纯 UDF 首刻后的续刻另待实盘验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
+当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、带独立 Mac 目录的 HFS 混合盘、虚拟分区和其他 UDF 版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 在 Nero 写完第 8 段后又追加了第 9 段。Finder 自动挂载的 13 个文件全部通过内容校验，光盘仍可追加。用户也在 Windows 和 Nero 中确认第 9 段可读。纯 UDF 首刻后的续刻另待实盘验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
 
 ## 专用 CD-R 验收
 

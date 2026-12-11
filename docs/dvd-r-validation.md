@@ -38,7 +38,7 @@ A、B、C 组沿用现有的 `work/cd-01-source/`，相对路径及预期摘要�
 
 在 macOS 27.2.1 上用系统磁盘映像工具只读打开合成镜像。首段使用 ISO9660/Joliet，后续两段加入 UDF 并在各段重新写入全部测试文件，macOS 自动打开了第三段，4 个文件的 SHA-256 全部匹配。改用 `mkisofs -udf -M` 导入旧文件时，macOS 自动打开第二段且三个文件名正确，但两个旧文件无法读取。若首段也使用混合格式，或在混合格式之后再追加普通 ISO，对照样本均打开首段。这组文件镜像缺少实体光驱的会话信息。后续在专用 DVD+R 上验证了纯 UDF 会话保留原文件位置、Finder 自动选中最新会话，以及 Windows 读取和 Nero 再追加。 [ECMA 多区段 DVD+R 格式，第 6.13.1.4 节](https://ecma-international.org/wp-content/uploads/ECMA_TR-112-3_1st_edition_december_2023.pdf#page=156)
 
-已有普通单层 DVD+R 的日常续刻在文件镜像上验证。ISO9660/Joliet 和支持的纯 UDF 1.02 各自接受自选内容作为来源。实体 UDF 已验证至 Windows 读取、Nero 追加和 Finder 回读。在同一张专用 DVD+R 上，SameDisc 已接续 Nero 写入的第 8 段，在 LBA 20752 追加第 9 段。12 个旧文件的路径、大小、数据地址和 SHA-256 与写前一致，新增文本的 76 字符中英文名称完整。macOS 自动挂载最新目录，13 个文件全部读回通过。光盘仍开放，下一可写 LBA 为 23344。第 9 段的 Windows/Nero 读取待验。
+已有普通单层 DVD+R 的日常续刻在文件镜像上验证。ISO9660/Joliet 和支持的纯 UDF 1.02 各自接受自选内容作为来源。实体 UDF 已验证至 Windows 读取、Nero 追加和 Finder 回读。在同一张专用 DVD+R 上，SameDisc 已接续 Nero 写入的第 8 段，在 LBA 20752 追加第 9 段。12 个旧文件的路径、大小、数据地址和 SHA-256 与写前一致，新增文本的 76 字符中英文名称完整。macOS 自动挂载最新目录，13 个文件全部读回通过。光盘仍开放，下一可写 LBA 为 23344。用户已在 Windows 和 Nero 中确认第 9 段可读。
 
 ### 光驱报告的轨道长度与 UDF 镜像长度
 
