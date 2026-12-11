@@ -80,7 +80,7 @@ def assert_tree(read, start, count, ranges, expected):
 
 
 def check_recording_tail(work):
-    source = independent_source(work).read_bytes()
+    source = independent_source(work, ORIGINALS).read_bytes()
     blocks = len(source) // BLOCK
     last = blocks - 1
     zero = bytes(BLOCK)
@@ -122,6 +122,7 @@ def check_recording_tail(work):
 def nero_layout(drive):
     """Rearrange a synthetic second session like E99, without personal files."""
     (first, first_end), (start, end) = drive.ranges
+    end -= drive.track_padding
     with reader(drive.disc, drive.ranges) as (read, _):
         older = read_udf(read, first, first_end - first, drive.ranges[:1])
         current = read_udf(read, start, end - start, drive.ranges)
@@ -360,4 +361,4 @@ if __name__ == "__main__":
         for padding in (256, 257, 272, 276):
             work = Path(directory) / f"padding-{padding}"
             work.mkdir()
-            run(work, track_padding=padding)
+            run(work, track_padding=padding, nero=padding == 276, long_names=padding == 276)
