@@ -49,9 +49,13 @@ PLAN_KINDS = (*FIRST_KINDS, PLAN_KIND, DATA_PLAN_KIND)
 FIRST_VOLUME_ID = "SAMEDISC_A"
 MEDIA_SETTLING = {"BLANK_DISC", "DEVICE_BUSY", "DEVICE_UNAVAILABLE", "NO_DISC", "NO_DRIVE", "UNRECOGNIZED_DISC"}
 READBACK_GRACE_SECONDS = 20
-# A provisional 128 MiB reserve for sequential DVD session overhead.
+# Conservative reserve for DVD-R, blank media and unfamiliar DVD+R geometry.
 DVD_R_SESSION_RESERVE = 65_536
 DVD_R_FIRST_BORDER_MIN_LBA = 0xFF00
+DVD_PLUS_SESSION_GAP = 2048  # ECMA-349 Table 12: Closure and next Intro.
+DVD_PLUS_KEEP_OPEN = 2048    # ECMA-349 section 23.2: minimum free after closure.
+DVD_PLUS_TRACK_MARGIN = 512  # Recorded test tracks had up to 276 extra sectors.
+DVD_PLUS_BUDGET_MODEL = "dvd-plus-r-append-v1"
 
 
 def _verify_source(snapshot, *, fixture):
@@ -88,20 +92,24 @@ def _inputs(files):
     return {target: (Path(file["path"]), file["sha256"]) for target, file in files.items()}
 
 
-def _with_session_overhead(blocks, source, next_lba, medium="CD-R"):
+def _with_session_overhead(blocks, source, next_lba, medium="CD-R", *, legacy=False):
     previous_blocks = source.blocks if source is not None else 0
     previous_end = source.start + source.blocks if source is not None else 0
     if medium in DVD_CAPACITIES:
         # Account for 16-sector ECC padding and at least the last measured session gap.
         padded = (blocks + 15) // 16 * 16
+        gap = next_lba - previous_end
+        if medium == "DVD+R" and source is not None and not legacy:
+            session_gap = DVD_PLUS_SESSION_GAP if gap == DVD_PLUS_SESSION_GAP else max(DVD_R_SESSION_RESERVE, gap)
+            return padded + session_gap + DVD_PLUS_KEEP_OPEN + DVD_PLUS_TRACK_MARGIN
         if source is None:
             padded = max(padded, DVD_R_FIRST_BORDER_MIN_LBA)
-        return padded + max(DVD_R_SESSION_RESERVE, next_lba - previous_end)
+        return padded + max(DVD_R_SESSION_RESERVE, gap)
     overhead = max(SESSION_OVERHEAD, next_lba - previous_end)
     return max(previous_blocks, blocks) + overhead
 
 
-def _budget(image, blocks, source, disc):
+def _budget(image, blocks, source, disc, *, legacy=False):
     try:
         result = subprocess.run(["/usr/bin/drutil", "size", "-nodrive", str(image)],
                                 capture_output=True, check=True, timeout=30)
@@ -110,8 +118,12 @@ def _budget(image, blocks, source, disc):
     size = re.search(rb"Blocks needed:\s+(\d+)", result.stdout)
     if size is None or int(size[1]) < blocks:
         raise CliError("SIZE_UNAVAILABLE", "macOS returned no consistent image size.")
-    budget = _with_session_overhead(int(size[1]), source, disc["next_lba"], disc.get("medium", "CD-R"))
+    args = (int(size[1]), source, disc["next_lba"], disc.get("medium", "CD-R"))
+    budget = _with_session_overhead(*args)
     ensure_space(budget, disc["free_blocks"])
+    if legacy:
+        budget = _with_session_overhead(*args, legacy=True)
+        ensure_space(budget, disc["free_blocks"])
     return budget
 
 
@@ -206,6 +218,8 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
             plan["skipped_files"] = skipped
         if medium in DVD_CAPACITIES:
             plan["source_metadata_sha256"] = metadata_digest(metadata)
+        if medium == "DVD+R":
+            plan["capacity_model"] = DVD_PLUS_BUDGET_MODEL
         if is_udf:
             plan.update(filesystem="UDF", volume_label=captured_volume_label(metadata, source.start))
         plan["plan_id"] = plan_digest(plan)
@@ -310,6 +324,9 @@ def _load_ready(path):
         raise CliError("INVALID_PLAN", "The incremental selection counts are invalid.")
     disc = plan["disc"]
     medium = disc.get("medium")
+    if "capacity_model" in plan and (plan["capacity_model"] != DVD_PLUS_BUDGET_MODEL
+                                      or medium != "DVD+R" or plan["kind"] in FIRST_KINDS):
+        raise CliError("INVALID_PLAN", "This plan uses an unknown capacity calculation.")
     if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] == FIRST_DATA_PLAN_KIND)
             or type(disc.get("session")) is not int
             or not isinstance(disc.get("device"), str) or not re.fullmatch(r"disk[0-9]+", disc["device"])
@@ -398,7 +415,11 @@ def _check_ready(plan_path, plan):
             verified = verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), new_directories)
     if verified != expected:
         raise CliError("IMAGE_MISMATCH", "The image does not match the approved directory and hash.")
-    if _budget(image, expected[0], source, disc) != plan["budget_blocks"]:
+    if disc["medium"] == "DVD+R" and source is not None and "capacity_model" not in plan:
+        budget = _budget(image, expected[0], source, disc, legacy=True)
+    else:
+        budget = _budget(image, expected[0], source, disc)
+    if budget != plan["budget_blocks"]:
         raise CliError("PLAN_CHANGED", "The calculated session budget changed after verification.")
     return image
 

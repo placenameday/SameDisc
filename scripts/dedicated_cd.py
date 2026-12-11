@@ -130,13 +130,16 @@ def prepare_source(snapshot):
 def data_source_track(snapshot):
     """Locate the latest track only if the disc has an appendable layout."""
     binding(snapshot)
-    _, tracks, _ = snapshot
+    status, tracks, _ = snapshot
     recorded = [track for track in tracks if not track.blank]
     numbers = list(range(1, len(recorded) + 1))
     if ([track.number for track in recorded] != numbers or [track.session for track in recorded] != numbers
             or any(track.mode not in CD_DATA_PAYLOAD for track in recorded)
             or any(left.start + left.blocks > right.start for left, right in zip(recorded, recorded[1:]))):
         raise DiscStatusError("UNSUPPORTED_FORMAT", "The disc must have one supported data track per session in order.")
+    # ECMA-349 §23.2 requires finalization when closing session 191.
+    if status["medium"] == "DVD+R" and recorded[-1].session >= 190:
+        raise DiscStatusError("SESSION_LIMIT", "Another session would finalize this DVD+R.")
     return recorded[-1]
 
 

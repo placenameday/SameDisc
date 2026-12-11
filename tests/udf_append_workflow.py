@@ -245,7 +245,7 @@ def run(work, *, nero=False, native_mount=False, long_names=False, track_padding
     first = independent_source(work, originals)
     drive = FileDVD(work)
     drive.track_padding = track_padding
-    drive.addresses = [0, 3072, 6144, 9216]
+    drive.addresses = [0, first.stat().st_size // BLOCK + 2048, 6144, 9216]
     drive.medium = "DVD+R"
     drive.status_label = "DVD+RW"
     drive.profile = 27
@@ -290,6 +290,11 @@ def run(work, *, nero=False, native_mount=False, long_names=False, track_padding
             assert "64 characters" in joliet_limit["message"]
         plan = run_cli("plan", *paths)
         assert plan["filesystem"] == "UDF" and plan["retained_files"] == len(originals)
+        assert plan["budget_blocks"] == plan["image_blocks"] + 4608
+        drive.free_override = plan["budget_blocks"] - 1
+        short = run_cli("plan", *paths, status_code=1, reason="INSUFFICIENT_SPACE")
+        assert short["required_blocks"] == plan["budget_blocks"]
+        drive.free_override = None
         approve.assert_not_called()
         assert not drive.write_hashes
         ready = Path(plan["plan_path"])

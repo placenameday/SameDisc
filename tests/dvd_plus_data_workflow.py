@@ -2,6 +2,7 @@
 """Exercise ordinary DVD+R continuation with synthetic ISO/Joliet sessions."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import shlex
@@ -11,11 +12,44 @@ from unittest import mock
 from dedicated_workflow import run_inline
 from dvd_r_workflow import FileDVD, browse, changed_bytes, run_cli
 from offline_sessions import BLOCK, append_image, read_image, verify
+from cd_device import DiscStatusError, Track
+from cli_plan import plan_digest
+from dedicated_cd import data_source_track
+from physical import _with_session_overhead
 from session_image import write_initial_iso
 from sessions import make_source
 
 
+def check_capacity_boundaries():
+    prior = Track(8, 8, 18112, 592, 1, False, False, None)
+    # Session 9 consumed 2592 sectors. Reserve the possible track padding and
+    # post-close free space too. Unfamiliar gaps and blank media stay conservative.
+    assert _with_session_overhead(544, prior, 20752, "DVD+R") == 5152
+    assert _with_session_overhead(545, prior, 20752, "DVD+R") == 5168
+    assert _with_session_overhead(544, prior, 20752, "DVD+R", legacy=True) == 66080
+    assert _with_session_overhead(192, prior, 20752, "DVD+R") >= 464 + 2048 + 2048
+    for gap in (0, 2000, 2064, 70000):
+        required = _with_session_overhead(544, prior, prior.start + prior.blocks + gap, "DVD+R")
+        assert required >= 544 + max(65536, gap) + 2048
+    assert _with_session_overhead(544, prior, 20752, "DVD-R") == 66080
+    for medium in ("DVD-R", "DVD+R"):
+        assert _with_session_overhead(188, None, 0, medium) == 0xFF00 + 65536
+
+    def tracks(count):
+        return [Track(i + 1, i + 1, i * 2560, 512, 1, False, False, None) for i in range(count)]
+
+    with mock.patch("dedicated_cd.binding"):
+        assert data_source_track(({"medium": "DVD+R"}, tracks(189), None)).session == 189
+        try:
+            data_source_track(({"medium": "DVD+R"}, tracks(190), None))
+        except DiscStatusError as error:
+            assert error.reason == "SESSION_LIMIT"
+        else:
+            raise AssertionError("session 191 would finalize the disc")
+
+
 def run(work):
+    check_capacity_boundaries()
     drive = FileDVD(work)
     drive.medium = "DVD+R"
     drive.status_label = "DVD+RW"  # drutil's XML label is ambiguous; the MMC profile is 27.
@@ -44,6 +78,11 @@ def run(work):
         run_cli(second, status_code=1, reason="BLANK_DISC")
         assert drive.raw_reads == 0
         drive.ranges = append_image(drive.disc, first, 0, [])
+        assert drive.ranges[-1][1] <= 464
+        drive.ranges = [(0, 464)]
+        with drive.disc.open("r+b") as image:
+            image.truncate(464 * BLOCK)
+        drive.addresses[1] = 2512
 
         for profile, reason in ((26, "UNSUPPORTED_MEDIA"), (43, "UNRECOGNIZED_DISC"), (None, "UNRECOGNIZED_DISC")):
             drive.profile = profile
@@ -92,6 +131,15 @@ def run(work):
 
         plan = run_cli("plan", second)
         ready = Path(plan["plan_path"])
+        required = 16 * ((plan["image_blocks"] + 15) // 16) + 4608
+        assert plan["budget_blocks"] == required
+        drive.free_override = required - 1
+        short = run_cli("plan", second, status_code=1, reason="INSUFFICIENT_SPACE")
+        assert short["required_blocks"] == required and short["free_blocks"] == required - 1
+        drive.free_override = required
+        assert run_cli("plan", second)["budget_blocks"] == required
+        run_cli("append", "--plan", ready, status_code=1, reason="DISC_CHANGED")
+        drive.free_override = None
         assert plan["disc"] == "Open data disc (experimental)" and plan["retained_files"] == len(originals)
         assert plan["target_lba"] == drive.addresses[1] and plan["keep_open"]
         with changed_bytes(drive.disc, 16 * BLOCK + 40, b"Y"):
@@ -102,6 +150,19 @@ def run(work):
         approve.return_value = False
         assert run_cli("append", "--plan", ready)["status"] == "cancelled"
         assert approve.call_args.args[0]["selected_names"] == [second.name]
+
+        # Recreate an alpha.3 ready.json and use it through confirmation, write and later verify.
+        saved = json.loads(ready.read_text())
+        del saved["capacity_model"]
+        saved["plan_id"] = plan_digest(saved)
+        ready.write_text(json.dumps(saved))
+        run_cli("append", "--plan", ready, status_code=1, reason="PLAN_CHANGED")
+        saved["budget_blocks"] = 16 * ((plan["image_blocks"] + 15) // 16) + 65536
+        saved["plan_id"] = plan_digest(saved)
+        original_plan = json.dumps(saved)
+        ready.write_text(original_plan)
+        assert run_cli("append", "--plan", ready)["status"] == "cancelled"
+        assert ready.read_text() == original_plan
 
         def swap_disc(_):
             drive.insertion += 1

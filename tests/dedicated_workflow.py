@@ -686,9 +686,10 @@ def test_default_burn(work):
         with (mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True, readline=lambda: answer)),
               redirect_stderr(StringIO()) as prompt):
             accepted = confirm_write(summary)
-        blank, selected, space, gap, question = prompt.getvalue().splitlines()
+        blank, selected, *space, gap, question = prompt.getvalue().splitlines()
         assert blank == gap == "" and selected.strip() == f"-  {summary['selected_names'][0]}"
-        assert "needed" in space and space.endswith("writable")
+        space = " ".join(space)
+        assert "to write" in space and "needed incl. reserve" in space and space.endswith("writable")
         assert question.strip() == ">  Write to disc? [y/N]"
         return accepted
 
@@ -734,7 +735,8 @@ def test_default_burn(work):
             assert Path(preview["plan_path"]).is_file()
             with redirect_stdout(StringIO()) as stdout:
                 cli.emit(preview, False)
-            assert all(label in stdout.getvalue() for label in ("Start LBA", "Image", "SHA-256", "Plan"))
+            labels = ("Start LBA", "Session image", "Volume", "SHA-256", "Plan")
+            assert all(label in stdout.getvalue() for label in labels)
             written = burn(extra, "verified")
             assert written["session"] == 2 and written["files"] == 2
     assert drive.writes == 2 and settle.call_count == 2

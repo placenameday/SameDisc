@@ -21,7 +21,7 @@ from joliet_names import DiscNameError
 from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
 
-VERSION = "0.1.0-alpha.3"
+VERSION = "0.1.0-alpha.4"
 COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status", "open"}
 
 SELECTION_HINTS = {
@@ -38,7 +38,7 @@ SELECTION_HINTS = {
 }
 MEDIA_RECHECK = {
     "NO_DRIVE", "NO_DISC", "DEVICE_BUSY", "UNRECOGNIZED_DISC", "DISC_CHANGED",
-    "DISC_CLOSED", "DISC_FULL", "READ_ONLY_MEDIA", "UNSUPPORTED_MEDIA",
+    "DISC_CLOSED", "DISC_FULL", "READ_ONLY_MEDIA", "UNSUPPORTED_MEDIA", "SESSION_LIMIT",
 }
 
 HINTS = {
@@ -50,6 +50,7 @@ HINTS = {
     "UNRECOGNIZED_DISC": "Check whether Finder can open this disc. Use another drive if this one cannot recognize it.",
     "BLANK_DISC": "Run samedisc with your files to prepare the first session.",
     "DISC_FULL": "Use a fresh disc for the new files. Copy the existing files in Finder if the disc mounts.",
+    "SESSION_LIMIT": "Use a fresh disc for the new files.",
     "NO_WRITABLE_SPACE": "Run inspect to check the disc state. Use a fresh disc if there is no writable address.",
     "DISC_CLOSED": "Use a fresh disc for new files. Existing files can be copied in Finder if the disc mounts.",
     "READ_ONLY_MEDIA": "Use a writable CD-R or DVD-R for new files. Open the current disc in Finder if it mounts.",
@@ -199,6 +200,7 @@ def emit(result, json_output, *, compact=False):
         ui.line()
         ui.status("Not enough disc space", "bad")
         ui.details(*amounts, emphasize_first=True)
+        ui.details("Includes session allowance.")
         ui.details(hint)
     elif result["status"] == "rejected" and (reason in SELECTION_HINTS or (compact and reason in MEDIA_RECHECK)):
         ui = Terminal(sys.stderr)
@@ -300,8 +302,9 @@ def emit_selection_counts(summary, ui):
 
 def emit_dedicated_summary(summary, stream, *, details=False):
     ui = Terminal(stream)
-    needed = f"{byte_size(summary['budget_blocks'] * BLOCK)} needed"
-    free = byte_size(summary["free_blocks"] * BLOCK)
+    image = byte_size(summary["image_blocks"] * BLOCK)
+    needed = byte_size(summary["budget_blocks"] * BLOCK)
+    free = f"{byte_size(summary['free_blocks'] * BLOCK)} writable"
     if details:
         source = summary["source_session"]
         target = str(summary["target_session"])
@@ -315,7 +318,9 @@ def emit_dedicated_summary(summary, stream, *, details=False):
         ui.heading(title)
         ui.rows(("Drive", f"{summary['drive']} ({summary['device']})"),
                 ("Target", f"{summary['medium']} · {summary['disc']}"),
-                ("Session", session), ("Files", files), ("Space", f"{needed} / {free} free"))
+                ("Session", session), ("Files", files),
+                ("Session image", f"{image} ({summary['image_blocks']:,} blocks)"),
+                ("Space", f"{needed} needed with session allowance / {free}"))
     else:
         ui.line()
     selected = summary.get("selected_names", [])
@@ -330,11 +335,11 @@ def emit_dedicated_summary(summary, stream, *, details=False):
     if details:
         ui.section("Write details")
         ui.rows(("Start LBA", summary["target_lba"]),
-                ("Image", f"{summary['image_blocks']:,} blocks · volume {summary['volume_label']}"),
+                ("Volume", summary["volume_label"]),
                 ("SHA-256", summary["image_sha256"]), ("Plan", summary["plan_path"]))
         ui.details("Disc stays open")
     else:
-        ui.details(needed, f"{free} writable", emphasize_first=True)
+        ui.details(f"{image} to write", f"{needed} needed incl. reserve", free, emphasize_first=True)
         if "(experimental)" in summary["disc"]:
             ui.status(f"Experimental {summary['medium']} support", "warning")
 

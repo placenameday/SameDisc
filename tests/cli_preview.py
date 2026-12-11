@@ -344,9 +344,11 @@ def check_review_and_results():
         def isatty(self):
             return True
 
-    summary = {"source_session": 3, "target_session": 4, "selected_names": ["会议记录.pdf"], "new_files": 1,
-               "retained_files": 8, "budget_blocks": 1024, "free_blocks": 32768, "medium": "DVD-R",
-               "disc": "Open data disc (experimental)", "drive": "Test drive", "device": "disk4"}
+    summary = {"status": "ready", "source_session": 3, "target_session": 4, "target_lba": 22016,
+               "selected_names": ["会议记录.pdf"], "new_files": 1, "retained_files": 8, "image_blocks": 512,
+               "budget_blocks": 1024, "free_blocks": 32768, "medium": "DVD-R",
+               "disc": "Open data disc (experimental)", "drive": "Test drive", "device": "disk4",
+               "volume_label": "SAME_DISC", "image_sha256": "a" * 64, "plan_path": "/mock/ready.json"}
     with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "COLUMNS": "80"}):
         os.environ.pop("NO_COLOR", None)
         with mock.patch("sys.stdin", Console("yes\n")), redirect_stderr(Console()) as review:
@@ -355,8 +357,17 @@ def check_review_and_results():
         assert "\033[1;33m!\033[0m" in preview and "\033[1;36m•\033[0m" in preview
         blank, selected, space, warning, gap, prompt = preview.splitlines()
         assert blank == gap == "" and "会议记录.pdf" in selected
-        assert "2.0 MiB needed" in space and "64.0 MiB writable" in space
+        assert "1.0 MiB to write" in space and "2.0 MiB needed incl. reserve" in space
+        assert "64.0 MiB writable" in space
         assert "Experimental DVD-R support" in warning and "Write to disc? [y/N]" in prompt
+        with redirect_stdout(Console()) as detailed:
+            emit(summary, False)
+        assert "1.0 MiB (512 blocks)" in detailed.getvalue()
+        assert "2.0 MiB needed with session allowance / 64.0 MiB writable" in detailed.getvalue()
+        with redirect_stdout(StringIO()) as ready_report:
+            emit(summary, True)
+        ready = json.loads(ready_report.getvalue())
+        assert (ready["image_blocks"], ready["budget_blocks"], ready["free_blocks"]) == (512, 1024, 32768)
         notice = Console()
         with Terminal(notice).temporary_notice("Preparing files"):
             assert "Preparing files" in notice.getvalue()
@@ -373,9 +384,10 @@ def check_review_and_results():
         with mock.patch("cli.run_burn", side_effect=lambda _: ensure_space(required, free)):
             with redirect_stdout(StringIO()), redirect_stderr(Console()) as rejected:
                 assert cli_main(["会议记录.pdf"]) == 1
-            blank, status, amounts, hint = rejected.getvalue().splitlines()
+            blank, status, amounts, allowance, hint = rejected.getvalue().splitlines()
             assert blank == "" and "\033[1;31m×\033[0m" in status and "Not enough disc space" in status
             assert "650.0 MiB needed" in amounts and "604.0 MiB writable" in amounts
+            assert "Includes session allowance." in allowance
             assert "Use less data or a new disc." in hint
             with redirect_stdout(StringIO()) as report:
                 assert cli_main(["会议记录.pdf", "--json"]) == 1
@@ -395,7 +407,7 @@ def check_review_and_results():
             assert cli_main(["会议记录.pdf"]) == 1
         assert rejected.getvalue().splitlines() == [
             "", "   × Not enough disc space", "   604.0 MiB needed", "   604.0 MiB writable", "   2.0 KiB short",
-            "   Use less data or a new disc.",
+            "   Includes session allowance.", "   Use less data or a new disc.",
         ]
     print("PASS review, success and failure use semantic symbols, color and narrow-terminal wrapping")
 
@@ -422,7 +434,7 @@ def check_capacity_retry():
             return True
 
     disc = {"status": "inspected", "medium": "CD-R", "appendable": True, "free_blocks": 309248}
-    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024,
+    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024, "image_blocks": 512,
                "free_blocks": disc["free_blocks"], "selected_names": ["会议 记录.pdf", "照片"]}
 
     def prepare(paths):
@@ -469,7 +481,7 @@ def check_interactive_recovery(work):
     invalid.touch()
     missing = work / "已移动.pdf"
     disc = {"status": "inspected", "medium": "CD-R", "appendable": True, "free_blocks": 309248}
-    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024,
+    summary = {"plan_path": "/mock/ready.json", "disc": "Open data disc", "budget_blocks": 1024, "image_blocks": 512,
                "free_blocks": disc["free_blocks"], "selected_names": [good.name]}
 
     def prepare(paths):
