@@ -21,7 +21,7 @@ from joliet_names import JolietNameError
 from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
 
-VERSION = "0.1.0-alpha.2.dev0"
+VERSION = "0.1.0-alpha.2"
 COMMANDS = {"burn", "inspect", "plan", "build", "append", "verify", "status", "open"}
 
 SELECTION_HINTS = {

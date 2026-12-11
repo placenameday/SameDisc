@@ -1,8 +1,8 @@
 # SameDisc · 续刻
 
-为 macOS 做一个轻量的光盘续刻工具，让 Nero 和 Windows 自带刻录写过的开放 CD-R 能接着刻，并保留中文文件名、目录和已有文件。首个目标是 ISO9660/Joliet CD-R，DVD-R 单独验证。
+SameDisc 是一个 macOS 光盘续刻工具。把文件或文件夹拖进终端，确认后即可追加。旧文件保留在原来的盘面位置，写完会自动读回校验，光盘保持可追加。
 
-`v0.1.0-alpha.1` 是专用 CD-R 测试版。`./samedisc` 可以只读检查光盘、生成镜像、确认并写入一次、回验已刻文件。一张专用 CD-R 已通过 SameDisc 首刻、SameDisc 追加、Nero 再追加和 Mac 读回。普通文件盘的连续续刻及 DVD-R 仍待验收。 [CLI v0.1 设计](docs/tool-design.md)
+`v0.1.0-alpha.2` 包含 CD-R 的 ISO9660/Joliet 续刻，以及单层 DVD+R 的 ISO9660/Joliet、纯 UDF 1.02 实验支持。专用 CD-R 和 DVD+R 已有 Windows 读取、Nero 续刻及 Mac 回读记录。普通 DVD+R 的自选文件流程已用文件镜像验证。DVD-R 有独立的离线测试，实盘验收待做。 [CLI 设计](docs/tool-design.md)
 
 ## 使用命令行
 
@@ -31,6 +31,8 @@ samedisc '/路径/会议 资料.pdf'
 
 两种方式都按盘面准备首刻或续刻。空间不足、所选文件打不开或名称冲突时，终端会说明原因并回到文件选择。可以拖入其他文件或直接按回车退出。如果还没插盘、盘已满或封盘，可以在插盘或换盘后按提示重新检查。确认时显示文件和容量，输入 `y` 或 `yes` 开始写入，输入 `n`、`no` 或直接回车取消。输错字母时仍停在确认处。默认保持盘可追加，写完请求挂载并自动读回。完成行显示校验结果、会话号、总用时、盘上文件数和剩余可写空间。两种入口已用模拟光驱验证。
 
+可以反复拖入同一个文件夹。SameDisc 会核对盘上同路径文件的内容，只把新增文件和目录写入下一区段。全部相同会提示没有新内容并结束。同名文件改过内容时，终端会指出冲突。想保留两个版本，可以给新版本改名再拖入。
+
 交互终端用目录树显示盘上文件。确认刻录后，一行显示整体进度、当前阶段和预计剩余时间。估算结合实际读写速度与同类任务的耗时，并在有历史样本时把目录校验计入剩余时间。收尾超过平常耗时时，会用同类较慢的样本重估。依据不足时显示 `--:--:--`。读回校验通过时显示 100%，结果摘要显示实际总用时。设置 `NO_COLOR=1` 可以关闭颜色。
 
 刻录开始后，写入与校验在独立进程中完成。误关终端后，重新打开终端运行 `samedisc status`，即可查看最近一次刻录的进度或结果。刻录期间请让 Mac 和光驱保持通电、连接。
@@ -43,11 +45,11 @@ samedisc plan '/路径/会议 资料.pdf'
 
 `inspect` 只读检查盘面，空盘显示零区段及可用容量，`--history` 会逐段核对可读目录，包括可识别的只读数据盘。`plan` 只准备镜像和计划，之后可从同一计划确认写入。盘上文件名只显示在交互终端的盘面视图。需要供脚本读取时，可用 `samedisc --json` 或 `samedisc inspect --json` 获取脱敏结果。
 
-## 单层 DVD-R 实验支持
+## 单层 DVD 实验支持
 
 单层 DVD-R 走相同入口。确认摘要会标明 DVD-R 刻录仍处于实验阶段。先用无重要数据的专用盘。首刻、续刻、保持开放、中文名与内容校验均已通过文件模拟，实体光驱和 Windows/Nero 互操作待验收。 [DVD-R 实盘步骤](docs/dvd-r-validation.md)
 
-单层 DVD+R 已通过专用盘首刻和续刻实测。保有原始 A 组测试文件的盘可用日常入口续刻，确认时会显示实验提示。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
+已有内容的开放单层 DVD+R 可直接拖文件续刻。SameDisc 按盘面核对目录、剩余空间和下一次写入的位置。空白 DVD+R 的首刻仍使用专用测试入口。 [DVD+R 试验步骤](docs/dvd-r-validation.md#单层-dvdr--专用盘首刻试验)
 
 如果 Finder 显示的是 ISO9660/Joliet DVD 上较早的会话，运行 `samedisc open`。SameDisc 核对最新目录，以当前用户身份只读挂载，再用 Finder 打开。只有 macOS 明确要求更高权限时才会提示输入管理员密码。若 Mac 已锁屏或有文件正在使用，解锁并关闭占用的文件后再试。重新插盘后可再次运行这条命令。
 
@@ -59,9 +61,9 @@ samedisc plan '/路径/会议 资料.pdf'
 
 ### 从 UDF 继续追加
 
-开发版可在仍然开放的单层 DVD+R 专用测试盘上，从已验证的 UDF 1.02 目录继续追加。它核对原始 A 组内容，保留已有文件的光盘地址，只生成新目录和这次选中的文件。可用 `samedisc inspect --history` 查看文件系统，用 `samedisc plan --test-disc 文件路径` 只准备区段，用 `samedisc append --plan PLAN_PATH` 确认写入并读回。
+已有内容的开放单层 DVD+R 可以从受支持的 UDF 1.02 目录继续追加。新会话保留旧文件的光盘地址，只写目录和新增正文。日常使用 `samedisc 文件路径`。分步核对时，可以用 `samedisc inspect --history` 查看文件系统，用 `samedisc plan 文件路径` 准备区段，再用 `samedisc append --plan PLAN_PATH` 确认写入并读回。
 
-当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、虚拟分区和其他版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 导入 Nero 写入的会话并生成下一段镜像已通过只读实盘预检，实体写入及纯 UDF 首刻后的续刻待验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
+当前范围是使用单一物理分区和连续文件区段的纯 UDF 1.02 会话。UDF Bridge、带独立 Mac 目录的 HFS 混合盘、虚拟分区和其他 UDF 版本暂未支持。在由 ISO9660/Joliet 迁移到 UDF 的专用 DVD+R 上，SameDisc 从 UDF 续刻后，Finder 自动显示最新目录。该盘随后通过 Windows 读取、Nero 再续刻以及 Mac Finder 回读。SameDisc 导入 Nero 写入的会话并生成下一段镜像已通过只读实盘预检，实体写入及纯 UDF 首刻后的续刻待验收。`samedisc open` 可打开已由 Finder 挂载且目录匹配的 UDF 卷。
 
 ## 专用 CD-R 验收
 
@@ -116,6 +118,7 @@ python3 tests/cli_preview.py
 python3 tests/preview_boundaries.py
 python3 tests/dedicated_workflow.py
 python3 tests/dvd_r_workflow.py
+python3 tests/dvd_plus_data_workflow.py
 python3 tests/macos_visibility.py
 python3 tests/udf_append_workflow.py
 ```
@@ -126,6 +129,6 @@ python3 tests/udf_append_workflow.py
 
 ## English
 
-SameDisc is an early-stage macOS CLI for ISO 9660/Joliet CD-R sessions. This alpha supports read-only inspection and guarded writes to dedicated test discs. A dedicated CD-R passed initial writing and appending with SameDisc, appending with Nero, and readback on macOS. Broader CD-R writing and DVD-R support are pending validation. See the [CLI design](docs/tool-design.md).
+SameDisc is a macOS CLI for appending files to open data discs. Drop the same folder again to add new files. The CLI checks matching files by content, asks before writing, and verifies the recorded session. CD-R and a dedicated DVD+R have been tested across macOS, Windows, and Nero. File-backed tests cover ordinary single-layer DVD+R media with ISO9660/Joliet or supported UDF 1.02 layouts. DVD-R physical validation is pending. [CLI design](docs/tool-design.md)
 
 [MIT License](LICENSE)
