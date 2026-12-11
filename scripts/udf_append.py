@@ -14,7 +14,7 @@ from iso9660 import BLOCK, DirectoryLimitExceeded, Entry, InvalidImage, hash_ent
 from session_image import MAX_DIRECTORY_BLOCKS, validate_range, verified_digest
 from udf import (
     ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, FILE_SET, INTEGRITY, MAX_EXTENT, VOLUME_SEQUENCES, VOLUME_TAGS,
-    blocks, check_tag, read_udf, u16, write_tag,
+    blocks, check_tag, encode_name, read_udf, u16, write_tag,
 )
 
 
@@ -28,7 +28,7 @@ def _block_reader(handle, start, count):
 
 def verify_udf_append(image, start, previous, old_ranges, additions, directories, *, expected_volume):
     """Verify the tree and new bytes without reading any old file payload."""
-    _, expected = _append_layout(start, previous, old_ranges, additions, directories)
+    _, expected = _append_layout(start, previous, old_ranges, additions, directories, check_component=encode_name)
     with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode) or not before.st_size or before.st_size % BLOCK:
@@ -55,7 +55,7 @@ def verify_udf_append(image, start, previous, old_ranges, additions, directories
 
 
 def _fid(location, unique_id, name=None, *, directory=True):
-    encoded = b"" if name is None else b"\x10" + name.encode("utf-16-be")
+    encoded = b"" if name is None else encode_name(name)
     size = (FILE_ID_HEADER + len(encoded) + 3) & ~3
     result = bytearray(size)
     flags = 10 if name is None else 2 if directory else 0
@@ -189,7 +189,7 @@ def _copy_payload(out, path, size, expected_hash):
 def build_udf_append(output, metadata, source, start, previous, ranges, additions, directories, *, check_capacity):
     """Publish a verified session image with only new data and rebuilt directories."""
     output = _unused_output(output)
-    _, expected = _append_layout(start, previous, ranges, additions, directories)
+    _, expected = _append_layout(start, previous, ranges, additions, directories, check_component=encode_name)
     expected = {"": True, **expected}
     if len(expected) + 20 > MAX_DIRECTORY_BLOCKS:
         raise DirectoryLimitExceeded("The new UDF directory exceeds the metadata block limit.")

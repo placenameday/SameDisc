@@ -23,7 +23,7 @@ from append_image import build_append_image
 from disc_diagnostics import _probe_session
 from fixture_disc import NEXT_LBA, make_disc, read_disc
 from iso9660 import DirectoryLimitExceeded, Entry
-from joliet_names import JolietNameError
+from joliet_names import DiscNameError
 
 
 DRUTIL = ("/usr/bin/drutil", "status", "-xml")
@@ -159,7 +159,7 @@ def check_image_boundaries(work):
                 try:
                     build_append_image(work / "result.iso", metadata, source, NEXT_LBA,
                                        previous, ranges, {invalid: addition}, set())
-                except JolietNameError:
+                except DiscNameError:
                     pass
                 else:
                     raise AssertionError(invalid)

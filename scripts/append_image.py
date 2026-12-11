@@ -8,7 +8,7 @@ import stat
 from tempfile import TemporaryDirectory
 
 from iso9660 import BLOCK, InvalidImage, descriptors, hash_entry
-from joliet_names import validate_names
+from joliet_names import check_name, validate_names
 from session_image import (
     APPEND_VOLUME_ID, _run_xorriso, _write_metadata_source, payload_extents, read_trees, validate_range,
     verified_digest, write_initial_iso,
@@ -103,7 +103,7 @@ def _initial_layout(additions, directories):
     return mapped, expected
 
 
-def _append_layout(next_lba, previous, old_ranges, additions, directories):
+def _append_layout(next_lba, previous, old_ranges, additions, directories, *, check_component=check_name):
     if not old_ranges or next_lba < max(end for _, end in old_ranges):
         raise InvalidImage("new session layout overlaps an existing session or has no source range")
 
@@ -114,7 +114,7 @@ def _append_layout(next_lba, previous, old_ranges, additions, directories):
     expected = {path: entry.directory for path, entry in previous.items()}
     expected.update(dict.fromkeys(mapped, True))
     expected.update(dict.fromkeys(additions, False))
-    validate_names(expected)
+    validate_names(expected, check_component=check_component)
     return mapped, expected
 
 

@@ -7,7 +7,7 @@ from cd_device import READ_ONLY_BLOCKS, DiscStatusError, blank_disc, current_dis
 from cli_plan import MODE_NAMES
 from dedicated_cd import data_source_track
 from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem
-from joliet_names import JolietNameError
+from joliet_names import DiscNameError
 from session_image import UnsupportedHybridDVD, UnsupportedRockRidge, capture_session_metadata
 from udf import MEDIA as UDF_MEDIA, is_udf_metadata
 
@@ -28,7 +28,7 @@ def _probe_session(tracks, source, fd, block_bytes, *, include_paths=False, medi
         return {"reason": error.reason, "message": str(error)}
     except (UnsupportedRockRidge, UnsupportedHybridDVD) as error:
         return {"reason": "UNSUPPORTED_FORMAT", "message": str(error)}
-    except (UnsupportedFilesystem, JolietNameError):
+    except (UnsupportedFilesystem, DiscNameError):
         return {"reason": "UNSUPPORTED_FORMAT", "message": "This session uses directory features outside the supported format."}
     except InvalidImage:
         return {"reason": "DIRECTORY_UNVERIFIED", "message": "The data directory could not be verified."}

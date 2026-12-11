@@ -12,19 +12,29 @@ from dedicated_workflow import run_inline
 from dvd_r_workflow import FileDVD, changed_bytes, run_cli
 from dvd_udf_visibility_probe import mount_image
 from iso9660 import BLOCK, InvalidImage, hash_entry
+from joliet_names import DiscNameError
 from offline_sessions import append_image, reader
 from sessions import make_source
-from udf import ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, VOLUME_TAGS, check_tag, read_udf, u16, u32, write_tag
+from udf import (
+    ANCHOR, FILE_ENTRY_HEADER, FILE_ID_HEADER, VOLUME_TAGS, check_tag, decode_name, read_udf, u16, u32, write_tag,
+)
+from udf_append import _fid
 
 
 ORIGINALS = {"原有/正文.txt": b"Original file with payload.\n", "原有/空白.txt": b"", "plain.txt": b"Plain contents.\n"}
 ADDITIONS = {f"第二段/中文测试文件 {i:02}.txt": f"Fixture body {i:02}.\n".encode() for i in range(50)}
 ADDITIONS.update({"文" * 60 + ".txt": b"Full length Chinese name\n", "第二段/新空白.txt": b""})
+LONG_DIRECTORY = "ø" + "d" * 79
+ASCII_254 = "a" * 250 + ".txt"
+# One CJK character forces 16-bit compression while the UTF-8 path stays under 255 bytes.
+WIDE_127 = "文" + "w" * 122 + ".txt"
+LONG_ADDITIONS = {ASCII_254: b"254 ASCII characters\n", f"{LONG_DIRECTORY}/{WIDE_127}": b"127 wide characters\n"}
+LONG_ORIGINALS = {"原有/文" + "o" * 95 + ".txt": b"100 characters mastered by mkisofs\n"}
 
 
-def independent_source(work):
+def independent_source(work, originals):
     paths = work / "source"
-    make_source(paths, ORIGINALS)
+    make_source(paths, originals)
     image = work / "first.iso"
     subprocess.run(["mkisofs", "-quiet", "-udf", "-J", "-input-charset", "UTF-8", "-V", "UDF_TEST",
                     "-o", str(image), str(paths)], check=True, capture_output=True)
@@ -37,6 +47,28 @@ def independent_source(work):
         data.extend(anchor)
     image.write_bytes(data)
     return image
+
+
+def check_filename_records():
+    # Pure CJK names of these lengths cannot be created as local paths on macOS.
+    for name, encoded in ((ASCII_254, b"\x08" + ASCII_254.encode("ascii")),
+                          ("ø" * 254, b"\x08" + b"\xf8" * 254),
+                          ("文" * 100, b"\x10" + b"\x65\x87" * 100),
+                          ("文" * 127, b"\x10" + b"\x65\x87" * 127)):
+        record = _fid(1, 16, name, directory=False)
+        assert record[19] == len(encoded)
+        assert record[FILE_ID_HEADER:FILE_ID_HEADER + len(encoded)] == encoded
+        assert decode_name(encoded) == name
+    assert decode_name(b"\x10\x00A\x00B") == "AB"  # Earlier SameDisc images used 16-bit encoding for ASCII too.
+    for name, encoded_size, limit in (("a" * 255, 256, 254), ("文" * 128, 257, 127)):
+        try:
+            _fid(1, 16, name)
+        except DiscNameError as error:
+            assert error.reason == "UNSUPPORTED_NAME"
+            assert f"{encoded_size} encoded bytes" in str(error) and f"{limit} characters" in str(error)
+        else:
+            raise AssertionError("A UDF file identifier exceeded its one-byte length field")
+    print("PASS OSTA CS0 file identifier bytes and both length boundaries")
 
 
 def assert_tree(read, start, count, ranges, expected):
@@ -205,8 +237,10 @@ def check_native_mount(work, drive, expected):
     print("PASS with earlier recognition descriptors suppressed in the virtual test only, macOS read the full latest tree")
 
 
-def run(work, *, nero=False, native_mount=False, track_padding=0):
-    first = independent_source(work)
+def run(work, *, nero=False, native_mount=False, long_names=False, track_padding=0):
+    originals = ORIGINALS | LONG_ORIGINALS if long_names else ORIGINALS
+    additions = ADDITIONS | LONG_ADDITIONS if long_names else ADDITIONS
+    first = independent_source(work, originals)
     drive = FileDVD(work)
     drive.track_padding = track_padding
     drive.addresses = [0, 3072, 6144, 9216]
@@ -215,7 +249,7 @@ def run(work, *, nero=False, native_mount=False, track_padding=0):
     drive.profile = 27
     drive.ranges = append_image(drive.disc, first, 0, [])
     selected = work / "selected"
-    make_source(selected, ADDITIONS)
+    make_source(selected, additions)
     (selected / "保留的空目录").mkdir()
     repeated_folder = work / "source" / "原有"
     final_file = repeated_folder / "最后文件.txt"
@@ -233,13 +267,27 @@ def run(work, *, nero=False, native_mount=False, track_padding=0):
           mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)),
           mock.patch("cli.confirm_write", approve)):
         report = run_cli("inspect")
-        assert report["appendable"] and report["filesystems"] == ["UDF"]
+        assert report["appendable"] and report["filesystems"] == ["UDF"] and report["files"] == len(originals)
         with changed_bytes(drive.disc, 17 * BLOCK + 1, b"NSR03"):
             assert not run_cli("inspect", reason="UNSUPPORTED_FORMAT")["appendable"]
             run_cli("plan", *paths, status_code=1, reason="UNSUPPORTED_FORMAT")
         run_cli("plan", "--test-disc", *paths, status_code=1, reason="UNVERIFIED_TEST_DISC")
+        if long_names:
+            for name, limit in ((ASCII_254 + "a", 254), (WIDE_127 + "w", 127)):
+                too_long = work / name
+                too_long.touch()
+                rejected = run_cli("plan", too_long, status_code=1, reason="UNSUPPORTED_NAME")
+                assert name in rejected["message"] and f"{limit} characters" in rejected["message"]
+                assert "255" in rejected["message"] and "Rename" in rejected["hint"]
+            for name in ("NUL.txt", "non-BMP😀.txt"):
+                rejected = work / name
+                rejected.touch()
+                run_cli("plan", rejected, status_code=1, reason="UNSUPPORTED_NAME")
+            joliet_limit = run_cli("plan", "--fixture", "nero", selected / ASCII_254,
+                                   status_code=1, reason="UNSUPPORTED_NAME")
+            assert "64 characters" in joliet_limit["message"]
         plan = run_cli("plan", *paths)
-        assert plan["filesystem"] == "UDF" and plan["retained_files"] == len(ORIGINALS)
+        assert plan["filesystem"] == "UDF" and plan["retained_files"] == len(originals)
         approve.assert_not_called()
         assert not drive.write_hashes
         ready = Path(plan["plan_path"])
@@ -251,11 +299,18 @@ def run(work, *, nero=False, native_mount=False, track_padding=0):
             assert run_cli("inspect")["appendable"]
             run_cli("plan", "--test-disc", final_file, status_code=1, reason="UNVERIFIED_TEST_DISC")
         selection = (repeated_folder, work / "source" / "plain.txt")
+        skipped = len(originals)
+        if long_names:
+            selection += (selected / ASCII_254, selected / LONG_DIRECTORY)
+            skipped += len(LONG_ADDITIONS)
+            conflict = work / ASCII_254.upper()
+            conflict.touch()
+            run_cli("plan", conflict, status_code=1, reason="NAME_CONFLICT")
         result = run_cli(*selection)
-        assert result["status"] == "verified" and result["session"] == 3 and result["skipped_files"] == 3
+        assert result["status"] == "verified" and result["session"] == 3 and result["skipped_files"] == skipped
         assert run_cli("verify", "--plan", result["plan_path"])["session"] == 3
         repeated = run_cli(*selection)
-        assert repeated["status"] == "no_changes" and repeated["skipped_files"] == 4
+        assert repeated["status"] == "no_changes" and repeated["skipped_files"] == skipped + 1
         if not nero:
             assert run_cli("verify", "--plan", ready)["session"] == 2
         assert approve.call_count == len(drive.write_hashes) == 2
@@ -270,8 +325,8 @@ def run(work, *, nero=False, native_mount=False, track_padding=0):
         assert len(drive.write_hashes) == 2
 
     first_files = {}
-    expected_data = (ORIGINALS, ORIGINALS | ADDITIONS,
-                     ORIGINALS | ADDITIONS | {final_file.relative_to(work / "source").as_posix(): final_file.read_bytes()})
+    expected_data = (originals, originals | additions,
+                     originals | additions | {final_file.relative_to(work / "source").as_posix(): final_file.read_bytes()})
     for index, (start, end) in enumerate(drive.ranges):
         with reader(drive.disc, drive.ranges) as (read, _):
             files = assert_tree(read, start, end-start, drive.ranges[:index+1], expected_data[index])
@@ -290,6 +345,7 @@ def run(work, *, nero=False, native_mount=False, track_padding=0):
 
 
 if __name__ == "__main__":
+    check_filename_records()
     with TemporaryDirectory(prefix="samedisc-udf-append-test-") as directory:
         work = Path(directory) / "recording-tail"
         work.mkdir()
@@ -297,6 +353,9 @@ if __name__ == "__main__":
         for label in ("samedisc", "nero"):
             work = Path(directory) / label
             work.mkdir()
+            long_names_work = Path(directory) / f"{label}-long-names"
+            long_names_work.mkdir()
+            run(long_names_work, nero=label == "nero", long_names=True)
             run(work, nero=label == "nero", native_mount=True)
         for padding in (256, 257, 272, 276):
             work = Path(directory) / f"padding-{padding}"

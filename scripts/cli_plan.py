@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, FixtureChanged, make_disc, open_disc
 from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage, hash_entry
-from joliet_names import JolietNameError, check_name, path_key, validate_names
+from joliet_names import DiscNameError, check_name, path_key, validate_names
 from session_image import APPEND_VOLUME_ID, MAX_DIRECTORY_BLOCKS
 
 
@@ -64,8 +64,8 @@ def _content_conflict(target):
     return CliError("NAME_CONFLICT", f"{target!r} is already on the disc with different contents.")
 
 
-def input_manifest(paths, original, *, hash_original=None, check_capacity=None):
-    validate_names(original)
+def input_manifest(paths, original, *, check_component=check_name, hash_original=None, check_capacity=None):
+    validate_names(original, check_component=check_component)
     known = {path_key(path): (path, entry.directory) for path, entry in original.items()}
     files = {}
     directories = set()
@@ -73,9 +73,9 @@ def input_manifest(paths, original, *, hash_original=None, check_capacity=None):
 
     def visit(source, target):
         try:
-            check_name(source.name)
-        except JolietNameError as error:
-            raise CliError(error.reason, f"Windows-compatible discs cannot use this name: {target!r}.") from error
+            check_component(source.name)
+        except DiscNameError as error:
+            raise CliError(error.reason, f"SameDisc could not use {target!r}. {error}") from error
         info = source.lstat()
         directory = stat.S_ISDIR(info.st_mode)
         if not directory and not stat.S_ISREG(info.st_mode):
@@ -257,7 +257,7 @@ def build_plan(plan_path):
                 files, directories, skipped = input_manifest(
                     plan["inputs"], original,
                     hash_original=lambda entries: {name: hash_entry(read, entry) for name, entry in entries.items()})
-            except (CliError, JolietNameError, OSError) as error:
+            except (CliError, DiscNameError, OSError) as error:
                 raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
     except (FixtureChanged, OSError) as error:
         raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.") from error

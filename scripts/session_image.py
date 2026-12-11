@@ -83,14 +83,14 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
                 or (system[:2] == b"ER" and int.from_bytes(system[2:4], "big") in (512, 1024, 2048, 4096))):
             raise UnsupportedHybridDVD("This DVD has a Mac filesystem or partition map that SameDisc cannot preserve.")
         if allow_udf:
-            from udf import has_udf, read_udf
+            from udf import encode_name, has_udf, read_udf
 
             if has_udf(read(source.start + 16)):
                 udf = read_udf(read_payload, source.start, source.blocks, old_ranges)
                 if expected_files is not None and sum(not entry.directory for entry in udf.entries.values()) != expected_files:
                     raise InvalidImage("Unexpected number of files in the UDF session.")
                 if added_name is not None:
-                    validate_names([*udf.entries, added_name])
+                    validate_names([*udf.entries, added_name], check_component=encode_name)
                 return udf.metadata, udf.entries, old_ranges
         # A UDF bridge puts its extended recognition area alongside the ISO descriptors.
         limit = min(source.start + 49, source.start + source.blocks)

@@ -18,7 +18,7 @@ from xml.etree.ElementTree import ParseError
 from cd_device import DiscStatusError
 from cli_plan import CliError, read_private_json
 from iso9660 import InvalidImage
-from joliet_names import JolietNameError
+from joliet_names import DiscNameError
 import physical
 from progress_eta import WriteEstimate, WriteTimingHistory, remaining_seconds
 
@@ -260,7 +260,7 @@ def worker_main(path, lock_descriptor, approval_descriptor, wait):
         details = error.details if isinstance(error, CliError) else {}
         if isinstance(error, DiscStatusError):
             details.update({key: value for key, value in (("medium", error.medium), ("drive", error.drive)) if value})
-        if isinstance(error, (CliError, DiscStatusError, JolietNameError)):
+        if isinstance(error, (CliError, DiscStatusError, DiscNameError)):
             reason, message = error.reason, str(error)
         elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
             reason, message = "WORKSPACE_FULL", "This Mac ran out of space for the write."

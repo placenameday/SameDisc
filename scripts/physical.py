@@ -30,12 +30,12 @@ from dedicated_cd import (
     readback_tracks, verify_written,
 )
 from iso9660 import BLOCK, InvalidImage
-from joliet_names import JolietNameError
+from joliet_names import DiscNameError, check_name
 from progress_eta import ReadbackProgress
 from session_image import APPEND_VOLUME_ID
 from sessions import SESSIONS, make_source
 from terminal_ui import ProgressLine
-from udf import captured_volume_label, is_udf_metadata
+from udf import captured_volume_label, encode_name as encode_udf_name, is_udf_metadata
 from udf_append import build_udf_append, verify_udf_append
 
 
@@ -146,12 +146,12 @@ def _application_root():
     return root
 
 
-def _disc_inputs(paths, previous, disc, *, source=None, snapshot=None):
+def _disc_inputs(paths, previous, disc, *, check_component=check_name, source=None, snapshot=None):
     def check_capacity(blocks):
         required = _with_session_overhead(blocks, source, disc["next_lba"], disc["medium"])
         ensure_space(required, disc["free_blocks"])
 
-    return input_manifest(paths, previous, check_capacity=check_capacity,
+    return input_manifest(paths, previous, check_component=check_component, check_capacity=check_capacity,
                           hash_original=lambda entries: hash_source_files(snapshot, source, entries))
 
 
@@ -174,7 +174,10 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
-    files, directories, skipped = _disc_inputs(inputs, previous, disc, source=source, snapshot=snapshot)
+    is_udf = is_udf_metadata(metadata, source.start)
+    check_component = encode_udf_name if is_udf else check_name
+    files, directories, skipped = _disc_inputs(inputs, previous, disc, check_component=check_component,
+                                               source=source, snapshot=snapshot)
     new_directories = set(directories) - previous.keys()
     if not (files or new_directories):
         _require_same_disc(disc)
@@ -182,7 +185,6 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
-        is_udf = is_udf_metadata(metadata, source.start)
         if is_udf:
             def check_capacity(count):
                 ensure_space(_with_session_overhead(count, source, disc["next_lba"], medium), disc["free_blocks"])
@@ -373,9 +375,11 @@ def _check_ready(plan_path, plan):
                 raise DiscStatusError("DISC_CHANGED", "An existing file on the disc changed after planning.")
             return hashes
 
+        check_component = encode_udf_name if plan.get("filesystem") == "UDF" else check_name
         try:
-            files, directories, skipped = input_manifest(plan["inputs"], previous, hash_original=hash_original)
-        except (CliError, JolietNameError, OSError) as error:
+            files, directories, skipped = input_manifest(plan["inputs"], previous, check_component=check_component,
+                                                          hash_original=hash_original)
+        except (CliError, DiscNameError, OSError) as error:
             raise CliError("INPUT_CHANGED", "One of the selected inputs changed after verification.") from error
         new_directories = set(directories) - previous.keys()
         if (files != plan["files"] or directories != plan["directories"] or skipped != approved_skipped

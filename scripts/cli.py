@@ -17,7 +17,7 @@ from cli_plan import CliError, MODE_NAMES, SCHEMA_VERSION, build_plan, create_pl
 from disc_diagnostics import inspect_disc
 from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, make_disc, read_disc
 from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage
-from joliet_names import JolietNameError
+from joliet_names import DiscNameError
 from terminal_ui import Terminal, byte_size, elapsed_time, text_value
 
 
@@ -449,7 +449,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         emit({"status": "cancelled", "reason": "CANCELLED"}, json_output)
         return 130
-    except (CliError, DiscStatusError, JolietNameError, DirectoryLimitExceeded) as error:
+    except (CliError, DiscStatusError, DiscNameError, DirectoryLimitExceeded) as error:
         emit_rejection(error, json_output)
         return 2 if error.reason == "USAGE" else 1
     except (InvalidImage, OSError, subprocess.SubprocessError, ParseError,

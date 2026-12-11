@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from struct import pack_into, unpack_from
 
 from iso9660 import BLOCK, DirectoryLimitExceeded, Entry, InvalidImage, UnsupportedFilesystem
-from joliet_names import check_name, validate_names
+from joliet_names import DiscNameError, check_windows_name, validate_names
 from session_image import MAX_DIRECTORY_BLOCKS, validate_range
 
 
@@ -29,6 +29,7 @@ ZERO_SECTOR = bytes(BLOCK)
 FILE_SET = 257
 FILE_ENTRY_HEADER = 176
 FILE_ID_HEADER = 38
+MAX_FILE_ID_BYTES = 255
 MAX_EXTENT = (1 << 30) - 1
 
 
@@ -68,16 +69,39 @@ def is_udf_metadata(metadata, start):
     return has_udf(metadata.get(start + 16, b""))
 
 
+def encode_name(name):
+    """Encode one filename component as an OSTA CS0 file identifier."""
+    check_windows_name(name, filesystem="UDF")
+    try:
+        payload = name.encode("latin-1")
+        compression_id = 8
+    except UnicodeEncodeError:
+        payload = name.encode("utf-16-be")
+        compression_id = 16
+    encoded_size = 1 + len(payload)
+    if encoded_size > MAX_FILE_ID_BYTES:
+        max_chars = (MAX_FILE_ID_BYTES - 1) // (compression_id // 8)
+        raise DiscNameError(
+            "UNSUPPORTED_NAME",
+            f"This name needs {encoded_size} encoded bytes in UDF 1.02, "
+            f"which allows {MAX_FILE_ID_BYTES} including the compression ID. "
+            f"Shorten it to {max_chars} characters for {compression_id}-bit encoding.",
+        )
+    return bytes([compression_id]) + payload
+
+
 def decode_name(encoded):
     if not encoded or encoded[0] not in (8, 16):
         raise UnsupportedFilesystem("Unsupported UDF file name encoding.")
+    if len(encoded) > MAX_FILE_ID_BYTES:
+        raise InvalidImage(f"The UDF file identifier exceeds {MAX_FILE_ID_BYTES} encoded bytes.")
     try:
         name = encoded[1:].decode("latin-1" if encoded[0] == 8 else "utf-16-be")
     except UnicodeError as error:
         raise InvalidImage("Invalid UDF file name.") from error
     if name in (".", ".."):
         raise InvalidImage("Invalid UDF path component.")
-    check_name(name)
+    check_windows_name(name, filesystem="UDF")
     return name
 
 
@@ -305,7 +329,7 @@ def read_udf(read_sector, start, count, ranges, *, allow_track_padding=True):
                 raise DirectoryLimitExceeded("The UDF directory exceeds the metadata block limit.")
             pending.append(child)
 
-    validate_names(entries)
+    validate_names(entries, check_component=encode_name)
     descriptor_lbas = sorted(metadata)
     for first, last in file_ranges:
         index = bisect_left(descriptor_lbas, first)
