@@ -221,11 +221,14 @@ def emit(result, json_output, *, compact=False):
             ui.line("   " + hint)
     elif result["status"] == "planned":
         print(f"Synthetic {result['fixture']} source · keep {result['old_files']} files · add {result['new_files']} files")
+        emit_selection_counts(result, Terminal(sys.stdout))
         print(f"Estimate {result['estimated_blocks']} of {result['free_blocks']} blocks including session overhead")
         print(f"New volume label {result['volume_label']}")
         print(f"Plan {result['plan_path']}")
     elif result["status"] == "ready":
         emit_dedicated_summary(result, sys.stdout, details=True)
+    elif result["status"] == "no_changes":
+        Terminal(sys.stdout).status(result["message"], "good")
     elif result["status"] == "cancelled":
         Terminal(sys.stdout).status("Operation cancelled.", "warning")
     elif result["status"] == "opened":
@@ -264,6 +267,7 @@ def emit(result, json_output, *, compact=False):
         elif result.get("appendable") is False:
             details.append("Disc not writable")
         ui.status("Verified", details=details)
+        emit_selection_counts(result, ui)
         if result.get("status_update_pending"):
             ui.details("Could not save the verified result for samedisc status.")
     elif result["status"] in ("awaiting_readback", "verify_failed", "write_unknown"):
@@ -279,8 +283,19 @@ def emit(result, json_output, *, compact=False):
             ui.line("   " + hint)
     else:
         print(f"Verified synthetic append image at LBA {result['target_lba']} · {result['image_blocks']} blocks")
+        emit_selection_counts(result, Terminal(sys.stdout))
         print(f"Image {result['image_path']}")
         print(f"SHA-256 {result['image_sha256']}")
+
+
+def emit_selection_counts(summary, ui):
+    counts = []
+    if directories := summary.get("new_directories"):
+        counts.append(f"{directories} new {'folder' if directories == 1 else 'folders'}")
+    if skipped := summary.get("skipped_files"):
+        counts.append(f"{skipped} {'file' if skipped == 1 else 'files'} already on disc")
+    if counts:
+        ui.details(*counts)
 
 
 def emit_dedicated_summary(summary, stream, *, details=False):
@@ -311,6 +326,7 @@ def emit_dedicated_summary(summary, stream, *, details=False):
             ui.selected_name(name)
         if len(selected) > 6:
             ui.line("      " + ui.style(f"+ {len(selected) - 6} more selected items", "muted"))
+    emit_selection_counts(summary, ui)
     if details:
         ui.section("Write details")
         ui.rows(("Start LBA", summary["target_lba"]),
@@ -351,7 +367,6 @@ def confirm_write(summary):
 def run_burn(paths, *, confirm=None):
     from physical import burn_selected
 
-    require_confirmation_terminal()
     return burn_selected(paths, confirm if confirm is not None else confirm_write,
                          preparing=Terminal(sys.stderr).temporary_notice("Preparing files"))
 

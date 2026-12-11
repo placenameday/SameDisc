@@ -22,11 +22,12 @@ from append_image import (
 )
 from cd_device import DVD_CAPACITIES, DVD_PLUS_LABELS, DiscStatusError, blank_disc, current_disc
 from cli_plan import (
-    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest,
+    SCHEMA_VERSION, SESSION_OVERHEAD, CliError, ensure_space, file_state, input_manifest, no_changes,
     plan_digest, private_workspace, read_private_json, write_plan,
 )
 from dedicated_cd import (
-    ReadbackError, binding, metadata_digest, prepare_data_source, prepare_source, readback_tracks, verify_written,
+    ReadbackError, binding, hash_source_files, metadata_digest, prepare_data_source, prepare_source,
+    readback_tracks, verify_written,
 )
 from iso9660 import BLOCK, InvalidImage
 from joliet_names import JolietNameError
@@ -130,6 +131,7 @@ def _summary(plan_path, plan):
             "free_blocks": disc["free_blocks"], "budget_blocks": plan["budget_blocks"],
             "image_blocks": plan["image_blocks"], "image_sha256": plan["image_sha256"],
             "new_files": len(SESSIONS[0]) if kind == FIRST_PLAN_KIND else len(plan["files"]),
+            "new_directories": plan.get("new_directories", 0), "skipped_files": len(plan.get("skipped_files", {})),
             "retained_files": plan.get("retained_files", 0 if kind in FIRST_KINDS else None),
             "keep_open": True, "volume_label": plan.get("volume_label", FIRST_VOLUME_ID if kind == FIRST_PLAN_KIND else APPEND_VOLUME_ID)}
     if "filesystem" in plan:
@@ -144,12 +146,13 @@ def _application_root():
     return root
 
 
-def _disc_inputs(paths, previous, disc, *, source=None):
+def _disc_inputs(paths, previous, disc, *, source=None, snapshot=None):
     def check_capacity(blocks):
         required = _with_session_overhead(blocks, source, disc["next_lba"], disc["medium"])
         ensure_space(required, disc["free_blocks"])
 
-    return input_manifest(paths, previous, check_capacity=check_capacity)
+    return input_manifest(paths, previous, check_capacity=check_capacity,
+                          hash_original=lambda entries: hash_source_files(snapshot, source, entries))
 
 
 def _current_disc_with_dvd_plus():
@@ -171,7 +174,11 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
     source, metadata, previous, ranges = _verify_source(snapshot, fixture=fixture)
     disc = binding(snapshot)
     inputs = [os.path.abspath(path) for path in paths]
-    files, directories = _disc_inputs(inputs, previous, disc, source=source)
+    files, directories, skipped = _disc_inputs(inputs, previous, disc, source=source, snapshot=snapshot)
+    new_directories = set(directories) - previous.keys()
+    if not (files or new_directories):
+        _require_same_disc(disc)
+        return no_changes(skipped)
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
@@ -181,17 +188,20 @@ def prepare_plan(paths, *, snapshot=None, fixture=True):
                 ensure_space(_with_session_overhead(count, source, disc["next_lba"], medium), disc["free_blocks"])
 
             blocks, digest = build_udf_append(image, metadata, source, disc["next_lba"], previous, ranges,
-                                              _inputs(files), set(directories), check_capacity=check_capacity)
+                                              _inputs(files), new_directories, check_capacity=check_capacity)
         else:
             blocks, digest = build_append_image(image, metadata, source, disc["next_lba"], previous, ranges,
-                                                _inputs(files), set(directories))
+                                                _inputs(files), new_directories)
         budget = _budget(image, blocks, source, disc)
         _require_same_disc(disc)
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
                 "kind": PLAN_KIND if fixture else DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories,
+                "new_directories": len(new_directories),
                 "retained_files": sum(not entry.directory for entry in previous.values()),
                 "budget_blocks": budget, "image_blocks": blocks, "image_sha256": digest}
+        if skipped:
+            plan["skipped_files"] = skipped
         if medium in DVD_CAPACITIES:
             plan["source_metadata_sha256"] = metadata_digest(metadata)
         if is_udf:
@@ -216,7 +226,7 @@ def prepare_first_plan(paths=None):
             raise DiscStatusError("DISC_CHANGED", "The medium changed while checking the DVD+ profile.")
     medium = disc["medium"]
     inputs = [] if paths is None else [os.path.abspath(path) for path in paths]
-    files, directories = ({}, []) if paths is None else _disc_inputs(inputs, {}, disc)
+    files, directories, _ = ({}, [], {}) if paths is None else _disc_inputs(inputs, {}, disc)
     workspace = Path(mkdtemp(dir=_application_root(), prefix=medium.lower() + "-"))
     try:
         image = workspace / IMAGE_NAME
@@ -233,6 +243,7 @@ def prepare_first_plan(paths=None):
         plan = {"schema_version": SCHEMA_VERSION, "workspace_id": workspace.name,
                 "kind": FIRST_PLAN_KIND if paths is None else FIRST_DATA_PLAN_KIND,
                 "disc": disc, "inputs": inputs, "files": files, "directories": directories, "budget_blocks": budget,
+                "new_directories": len(directories),
                 "image_blocks": blocks, "image_sha256": digest}
         plan["plan_id"] = plan_digest(plan)
         path = workspace / "ready.json"
@@ -256,6 +267,8 @@ def prepare_selected(paths):
 def burn_selected(paths, confirm, *, preparing=None):
     with preparing if preparing is not None else nullcontext():
         prepared = prepare_selected(paths)
+    if prepared.get("status") == "no_changes":
+        return prepared
     path = Path(prepared["plan_path"])
     with ProgressLine(sys.stderr) as progress:
         try:
@@ -287,6 +300,12 @@ def _load_ready(path):
         raise CliError("PLAN_CHANGED", "The approved plan contents changed.")
     if "retained_files" in plan and (type(plan["retained_files"]) is not int or plan["retained_files"] < 0):
         raise CliError("INVALID_PLAN", "The retained file count is invalid.")
+    skipped = plan.get("skipped_files", {})
+    if (not isinstance(skipped, dict)
+            or any(not isinstance(file, dict) or not _is_sha256(file.get("sha256")) for file in skipped.values())
+            or ("new_directories" in plan and (type(plan["new_directories"]) is not int
+                                               or not 0 <= plan["new_directories"] <= len(plan["directories"])))):
+        raise CliError("INVALID_PLAN", "The incremental selection counts are invalid.")
     disc = plan["disc"]
     medium = disc.get("medium")
     if (medium not in ("CD-R", *DVD_CAPACITIES) or (medium == "DVD+R" and plan["kind"] == FIRST_DATA_PLAN_KIND)
@@ -346,21 +365,33 @@ def _check_ready(plan_path, plan):
     if plan["kind"] == FIRST_PLAN_KIND:
         verified = verify_initial_image(image, SESSIONS[0], FIRST_VOLUME_ID)
     else:
+        approved_skipped = plan.get("skipped_files", {})
+
+        def hash_original(entries):
+            hashes = hash_source_files(snapshot, source, entries)
+            if any(hashes[path] != approved_skipped[path]["sha256"] for path in hashes.keys() & approved_skipped.keys()):
+                raise DiscStatusError("DISC_CHANGED", "An existing file on the disc changed after planning.")
+            return hashes
+
         try:
-            files, directories = input_manifest(plan["inputs"], previous)
+            files, directories, skipped = input_manifest(plan["inputs"], previous, hash_original=hash_original)
         except (CliError, JolietNameError, OSError) as error:
             raise CliError("INPUT_CHANGED", "One of the selected inputs changed after verification.") from error
-        if files != plan["files"] or directories != plan["directories"]:
+        new_directories = set(directories) - previous.keys()
+        if (files != plan["files"] or directories != plan["directories"] or skipped != approved_skipped
+                or len(new_directories) != plan.get("new_directories", len(new_directories))):
             raise CliError("INPUT_CHANGED", "The selected inputs changed after verification.")
+        if not (files or new_directories):
+            raise CliError("INVALID_PLAN", "The append plan has no new files or directories.")
         if source is None:
             verified = verify_initial_files(image, _inputs(files), set(directories), APPEND_VOLUME_ID)
         elif plan.get("filesystem") == "UDF":
             if plan["volume_label"] != captured_volume_label(metadata, source.start):
                 raise CliError("PLAN_CHANGED", "The approved UDF volume label differs from the source.")
-            verified = verify_udf_append(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories),
+            verified = verify_udf_append(image, disc["next_lba"], previous, ranges, _inputs(files), new_directories,
                                          expected_volume=plan["volume_label"])
         else:
-            verified = verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), set(directories))
+            verified = verify_append_image(image, disc["next_lba"], previous, ranges, _inputs(files), new_directories)
     if verified != expected:
         raise CliError("IMAGE_MISMATCH", "The image does not match the approved directory and hash.")
     if _budget(image, expected[0], source, disc) != plan["budget_blocks"]:
@@ -556,7 +587,10 @@ def append_once(plan_path, confirm, *, progress=None, wait_for_disc=False):
         return {"status": "cancelled", "plan_path": str(plan_path), "plan_id": plan["plan_id"]}
 
     with _progress_scope(progress) as display:
-        return run_confirmed(plan_path, plan, display, wait_for_disc=wait_for_disc)
+        result = run_confirmed(plan_path, plan, display, wait_for_disc=wait_for_disc)
+    if summary["skipped_files"]:
+        result["skipped_files"] = summary["skipped_files"]
+    return result
 
 
 def _write_confirmed(plan_path, plan, lock_fd, display, *, wait_for_disc):

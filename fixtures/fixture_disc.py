@@ -1,5 +1,6 @@
 """Construct ordinary file-backed, synthetic CD-R input for the CLI and tests."""
 
+from contextlib import contextmanager
 from hashlib import file_digest
 import os
 import stat
@@ -84,7 +85,8 @@ def make_disc(work, fixture, *, volume_id="SAMEDISC_FIXTURE"):
     return image
 
 
-def read_disc(image, fixture, *, expected_sha256=None):
+@contextmanager
+def open_disc(image, fixture, *, expected_sha256=None):
     with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         info = os.fstat(handle.fileno())
         length = info.st_size
@@ -99,17 +101,24 @@ def read_disc(image, fixture, *, expected_sha256=None):
             raise InvalidImage("invalid synthetic image length")
         source = Track(1, 1, 0, length // BLOCK, FIXTURES[fixture], False, False, None)
 
-        def read_raw(lba):
+        def read_payload(lba):
+            validate_range(lba, 1, [(source.start, source.start + source.blocks)])
             handle.seek(lba * BLOCK)
             payload = handle.read(BLOCK)
             if len(payload) != BLOCK:
                 raise InvalidImage("short read from synthetic source")
-            return raw_sector(lba, payload, source.mode)
+            return payload
 
         metadata, original, ranges = capture_session_metadata(
-            [source], read_raw, source_session=1, expected_files=len(SESSIONS[0]), added_name=None,
+            [source], lambda lba: raw_sector(lba, read_payload(lba), source.mode),
+            source_session=1, expected_files=len(SESSIONS[0]), added_name=None,
         )
+        yield source, metadata, original, ranges, read_payload
         after = os.fstat(handle.fileno())
         if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise FixtureChanged("The synthetic source changed during metadata capture.")
-    return source, metadata, original, ranges
+            raise FixtureChanged("The synthetic source changed while it was being read.")
+
+
+def read_disc(image, fixture, *, expected_sha256=None):
+    with open_disc(image, fixture, expected_sha256=expected_sha256) as (source, metadata, original, ranges, _):
+        return source, metadata, original, ranges

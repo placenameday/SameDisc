@@ -25,6 +25,7 @@ import dedicated_cd
 from fixture_disc import FREE_BLOCKS, NEXT_LBA, make_disc, raw_sector, read_disc
 import physical
 from progress_eta import WriteEstimate, WriteTimingHistory, remaining_seconds
+from sessions import SESSIONS
 from terminal_ui import ProgressLine
 import write_worker
 
@@ -747,6 +748,98 @@ def test_default_burn(work):
     print("PASS default path command: cancel, first write, append, keep-open and automatic readback")
 
 
+def test_incremental_burn(work):
+    class Console(StringIO):
+        def isatty(self):
+            return True
+
+    drive = FileDrive(work, "windows")
+    existing_a = work / "ascii.txt"
+    existing_a.write_bytes(SESSIONS[0]["ascii.txt"])
+    folder = work / "data"
+    folder.mkdir()
+    existing_b = folder / "existing.bin"
+    original_b = b"recorded in session B" * 250
+    existing_b.write_bytes(original_b)
+    opens = []
+
+    @contextmanager
+    def read_track(snapshot, track, blocks):
+        lbas = []
+        opens.append((track.session, lbas))
+        with drive.read_track(snapshot, track, blocks) as read:
+            def record(lba):
+                lbas.append(lba)
+                return read(lba)
+
+            yield record
+        dedicated_cd._require_same_snapshot(snapshot)
+
+    with (mock.patch("physical.Path.home", return_value=work / "home"),
+          mock.patch("physical.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd.current_disc", side_effect=drive.snapshot),
+          mock.patch("dedicated_cd._read_track", side_effect=read_track),
+          mock.patch("physical._budget", side_effect=lambda image, blocks, source, disc: blocks),
+          mock.patch("physical._burn_image", side_effect=AssertionError("no writes expected"))):
+        first = physical.prepare_selected([folder])
+        drive.appended = (Path(first["plan_path"]).parent / physical.IMAGE_NAME).read_bytes()
+        snapshot = drive.snapshot()
+        _, _, previous, _ = dedicated_cd.prepare_data_source(snapshot)
+        paths = [str(folder), str(existing_a)]
+        opens.clear()
+        with (mock.patch("physical._application_root", side_effect=AssertionError("no plan needed")),
+              mock.patch("cli.confirm_write", side_effect=AssertionError("no confirmation needed")),
+              mock.patch("cli.sys.stdin", StringIO()), redirect_stdout(StringIO()) as stdout):
+            assert cli.main([*paths, "--json"]) == 0
+        result = json.loads(stdout.getvalue())
+        assert result["status"] == "no_changes" and result["skipped_files"] == 2
+        assert "plan_path" not in result and "budget_blocks" not in result
+        assert len(opens) == 3 and opens[0][0] == 2
+        payload_reads = dict(opens[1:])
+        assert payload_reads[1] == [previous[existing_a.name].lba]
+        entry = previous[f"{folder.name}/{existing_b.name}"]
+        assert payload_reads[2] == list(range(entry.lba, entry.lba + entry.blocks))
+
+        existing_a.write_bytes(b"changed")
+        with (mock.patch("physical._application_root", side_effect=AssertionError("conflict must precede planning")),
+              mock.patch("cli.sys.stdin", Console("\n")), redirect_stdout(Console()), redirect_stderr(Console()) as terminal):
+            assert cli.main(paths) == 0
+        assert "different contents" in terminal.getvalue() and "Rename" in terminal.getvalue()
+        assert "Drag files or folders" in terminal.getvalue() and "Write to disc?" not in terminal.getvalue()
+        existing_a.write_bytes(SESSIONS[0]["ascii.txt"])
+
+        with (mock.patch("physical._require_same_disc", side_effect=CliError("DISC_CHANGED", "Original disc gone.")),
+              mock.patch("physical._application_root", side_effect=AssertionError("no plan needed"))):
+            expect_reason("DISC_CHANGED", lambda: physical.prepare_selected(paths))
+
+        (folder / "new-empty.bin").touch()
+        (folder / "new-empty-dir").mkdir()
+        with redirect_stdout(StringIO()) as stdout:
+            assert cli.main(["plan", *paths, "--json"]) == 0
+        result = json.loads(stdout.getvalue())
+        assert (result["new_files"], result["new_directories"], result["skipped_files"]) == (1, 1, 2)
+        plan_path = Path(result["plan_path"])
+        plan = physical._load_ready(plan_path)
+        assert plan["files"].keys() == {"data/new-empty.bin"}
+        approve = mock.Mock(return_value=False)
+        assert physical.append_once(plan_path, approve)["status"] == "cancelled"
+        approve.assert_called_once()
+
+        def change_after_review(_):
+            existing_b.write_bytes(b"x" * len(original_b))
+            return True
+
+        expect_reason("INPUT_CHANGED", lambda: physical.append_once(plan_path, change_after_review))
+        assert not physical._attempt_path(plan).exists()
+        existing_b.write_bytes(original_b)
+        drive.corrupt_original = True
+        with redirect_stdout(StringIO()) as stdout, mock.patch("cli.sys.stdin", mock.Mock(isatty=lambda: True)):
+            assert cli.main(["append", "--plan", str(plan_path), "--json"]) == 1
+        assert json.loads(stdout.getvalue())["reason"] == "DISC_CHANGED"
+        assert drive.writes == 0
+    print("PASS repeats on two CD tracks read only matching extents; no-op, mixed review and recheck prevent writes")
+
+
 if __name__ == "__main__":
     test_write_estimate()
     test_finishing_estimate()
@@ -776,3 +869,5 @@ if __name__ == "__main__":
             test_failed_media(Path(folder))
         with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
             test_default_burn(Path(folder))
+        with TemporaryDirectory(prefix="samedisc-drive-test-") as folder:
+            test_incremental_burn(Path(folder))

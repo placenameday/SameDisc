@@ -143,6 +143,36 @@ def prepare_data_source(snapshot):
     return source, metadata, previous, old_ranges
 
 
+def hash_source_files(snapshot, source, files):
+    """Hash only the requested file extents using the track that recorded each one."""
+    status, tracks, _ = snapshot
+    recorded = [track for track in tracks if not track.blank and not track.damaged
+                and track.session <= source.session and track.mode in CD_DATA_PAYLOAD]
+    by_track = {}
+    hashes = {}
+    try:
+        for path, entry in files.items():
+            if not entry.size:
+                hashes[path] = sha256(b"").hexdigest()
+                continue
+            owners = [track for track in recorded
+                      if track.start <= entry.lba < entry.lba + entry.blocks <= track.start + track.blocks]
+            if len(owners) != 1:
+                raise InvalidImage("The file extent does not belong to one recorded track.")
+            by_track.setdefault(owners[0], {}).setdefault(entry, []).append(path)
+        for track, extents in by_track.items():
+            with _read_track(snapshot, track, track.blocks) as read_raw:
+                read = data_sector_reader(read_raw, track.mode, status["reported_block_bytes"])
+                for entry in sorted(extents, key=lambda entry: entry.lba):
+                    digest = hash_entry(read, entry)
+                    hashes.update(dict.fromkeys(extents[entry], digest))
+    except DiscStatusError:
+        raise
+    except InvalidImage as error:
+        raise DiscStatusError("DISC_READ_FAILED", "The drive could not verify an existing file on the disc.") from error
+    return hashes
+
+
 def _capture(status, tracks, session, read_raw):
     try:
         return capture_session_metadata(tracks, read_raw, source_session=session, expected_files=None,

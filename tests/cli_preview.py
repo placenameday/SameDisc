@@ -19,9 +19,9 @@ from offline_sessions import BLOCK, ROOT, SESSIONS, append_image, read_image
 from cd_device import DiscStatusError
 from cli import confirm_write, emit, emit_disc
 from cli import main as cli_main
-from cli_plan import CliError, ensure_space, input_manifest
+from cli_plan import CliError, ensure_space, estimate_blocks, input_manifest
 from fixture_disc import read_disc
-from iso9660 import DirectoryLimitExceeded
+from iso9660 import DirectoryLimitExceeded, Entry
 from terminal_ui import ProgressLine, Terminal
 
 
@@ -43,16 +43,32 @@ def check_build(work, fixture, source_format):
     inputs.mkdir()
     folder = inputs / "简体 繁體"
     (folder / "子目录").mkdir(parents=True)
+    repeat = {name: data for name, data in SESSIONS[0].items() if name == "ascii.txt" or name.startswith(f"{folder.name}/")}
+    for name, data in repeat.items():
+        (inputs / name).write_bytes(data)
+    before = set(work.iterdir())
+    for selection, count in (((inputs / "ascii.txt",) * 2, 1), ((folder,), 2)):
+        result = cli(work, "plan", "--fixture", fixture, *map(str, selection))
+        assert result["status"] == "no_changes" and result["skipped_files"] == count
+        assert result["new_files"] == result["new_directories"] == 0 and "plan_path" not in result
+    assert set(work.iterdir()) == before
     (folder / "子目录" / "续刻.txt").write_bytes(b"new text\n")
     (folder / "空目录").mkdir()
     (inputs / "空文件.txt").touch()
-    result = cli(work, "plan", "--fixture", fixture, str(folder), str(inputs / "空文件.txt"))
+    result = cli(work, "plan", "--fixture", fixture, str(folder), str(inputs / "空文件.txt"), str(inputs / "ascii.txt"))
     assert (result["old_files"], result["new_files"], result["new_directories"]) == (4, 2, 1), result
+    assert result["skipped_files"] == 3 and result["estimated_blocks"] == estimate_blocks(1)
     plan = Path(result["plan_path"])
     assert plan.parent.stat().st_mode & 0o077 == plan.stat().st_mode & 0o077 == 0
+    (inputs / "ascii.txt").write_bytes(b"X" * len(repeat["ascii.txt"]))
+    cli(work, "build", "--plan", str(plan), reason="INPUT_CHANGED")
+    (inputs / "ascii.txt").write_bytes(repeat["ascii.txt"])
+    (folder / "空白.txt").unlink()
+    cli(work, "build", "--plan", str(plan), reason="INPUT_CHANGED")
+    (folder / "空白.txt").touch()
     built = cli(work, "build", "--plan", str(plan))
     image = Path(built["image_path"])
-    assert built["status"] == "verified" and image.stat().st_mode & 0o077 == 0
+    assert built["status"] == "verified" and built["skipped_files"] == 3 and image.stat().st_mode & 0o077 == 0
     assert result["volume_label"] == built["volume_label"] == "SAMEDISC"
     assert built["image_sha256"] == sha256(image.read_bytes()).hexdigest()
 
@@ -73,7 +89,7 @@ def check_build(work, fixture, source_format):
         elif data:
             assert built["target_lba"] <= entry.lba < built["target_lba"] + built["image_blocks"], name
     cli(work, "build", "--plan", str(plan), reason="OUTPUT_EXISTS")
-    print(f"PASS {fixture}: CLI plan/build, original paths and extents, new SHA-256 and empty directory")
+    print(f"PASS {fixture}: CLI no-op, incremental plan/build, original extents, new SHA-256 and empty directory")
 
 
 def check_rejections(work):
@@ -81,6 +97,39 @@ def check_rejections(work):
     note.write_bytes(b"conflicts with the synthetic disc")
     conflict = cli(work, "plan", "--fixture", "nero", str(note), reason="NAME_CONFLICT")
     assert note.name in conflict["message"] and str(note) not in conflict["message"]
+    exact = work / "ascii.txt"
+    exact.write_bytes(b"short")
+    with (mock.patch("cli_plan.file_state", side_effect=AssertionError("different sizes require no local read")),
+          mock.patch("cli_plan.hash_entry", side_effect=AssertionError("different sizes require no disc read")),
+          redirect_stdout(StringIO()) as output):
+        assert cli_main(["plan", "--fixture", "nero", str(exact), "--json"]) == 1
+    assert json.loads(output.getvalue())["reason"] == "NAME_CONFLICT"
+    exact.write_bytes(b"X" * len(SESSIONS[0]["ascii.txt"]))
+    changed = cli(work, "plan", "--fixture", "nero", str(exact), reason="NAME_CONFLICT")
+    assert "different contents" in changed["message"] and "Rename" in changed["hint"]
+    exact.unlink()
+    exact.mkdir()
+    cli(work, "plan", "--fixture", "nero", str(exact), reason="NAME_CONFLICT")
+    renamed = work / "cafe\u0301.txt"
+    renamed.touch()
+    with mock.patch("cli_plan.file_state", side_effect=AssertionError("name collisions require no payload read")):
+        try:
+            input_manifest([renamed], {"café.txt": Entry(0, 0, False)})
+        except CliError as error:
+            assert error.reason == "NAME_CONFLICT"
+        else:
+            raise AssertionError("Unicode-equivalent names were merged")
+    empty_root = work / "new empty folder"
+    empty_root.mkdir()
+    folder_only = cli(work, "plan", "--fixture", "windows", str(empty_root))
+    assert folder_only["new_files"] == 0 and folder_only["new_directories"] == 1
+    built_folder = cli(work, "build", "--plan", folder_only["plan_path"])
+    combined = work / "folder-only.iso"
+    source_image = Path(folder_only["plan_path"]).parent / "fixture.iso"
+    _, _, _, ranges = read_disc(source_image, "windows")
+    shutil.copyfile(source_image, combined)
+    ranges = append_image(combined, Path(built_folder["image_path"]), built_folder["target_lba"], ranges)
+    assert empty_root.name in read_image(combined, built_folder["target_lba"], ranges)[1]
     file = work / "report;draft.txt"
     file.touch()
     folder = work / "folder;draft"

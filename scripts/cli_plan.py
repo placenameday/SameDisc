@@ -8,8 +8,8 @@ import shutil
 import stat
 from tempfile import TemporaryDirectory, mkdtemp
 
-from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, FixtureChanged, make_disc, read_disc
-from iso9660 import BLOCK, DirectoryLimitExceeded
+from fixture_disc import FIXTURES, FREE_BLOCKS, NEXT_LBA, FixtureChanged, make_disc, open_disc
+from iso9660 import BLOCK, DirectoryLimitExceeded, InvalidImage, hash_entry
 from joliet_names import JolietNameError, check_name, path_key, validate_names
 from session_image import APPEND_VOLUME_ID, MAX_DIRECTORY_BLOCKS
 
@@ -51,12 +51,25 @@ def file_state(path, *, private=False, max_bytes=None):
     return before.st_size, digest
 
 
-def input_manifest(paths, original, *, check_capacity=None):
+def _hash_inputs(files):
+    for file in files.values():
+        source = Path(file["path"])
+        size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
+        if size != file["bytes"]:
+            raise CliError("INPUT_CHANGED", f"{source.name!r} changed size during preparation.")
+        file["sha256"] = digest
+
+
+def _content_conflict(target):
+    return CliError("NAME_CONFLICT", f"{target!r} is already on the disc with different contents.")
+
+
+def input_manifest(paths, original, *, hash_original=None, check_capacity=None):
     validate_names(original)
-    existing = {path_key(path): (path, entry.directory) for path, entry in original.items()}
-    known = existing.copy()
+    known = {path_key(path): (path, entry.directory) for path, entry in original.items()}
     files = {}
     directories = set()
+    skipped = {}
 
     def visit(source, target):
         try:
@@ -68,37 +81,59 @@ def input_manifest(paths, original, *, check_capacity=None):
         if not directory and not stat.S_ISREG(info.st_mode):
             raise CliError("INVALID_INPUT", f"{target!r} is not a regular file or folder.")
         key = path_key(target)
-        if key in known and (not directory or known[key] != (target, True)):
-            raise CliError("NAME_CONFLICT", f"The name {target!r} is already in use.")
+        if key in known:
+            if known[key] != (target, directory):
+                raise CliError("NAME_CONFLICT", f"{target!r} conflicts with {known[key][0]!r} in spelling or item type.")
+            if not directory:
+                selected = files.get(target) or skipped.get(target)
+                if selected is not None:
+                    if selected["path"] == str(source):
+                        return
+                    raise CliError("NAME_CONFLICT", f"More than one selected file would use {target!r}.")
         known[key] = (target, directory)
         if directory:
             directories.add(target)
             for child in sorted(source.iterdir()):
                 visit(child, f"{target}/{child.name}")
         else:
-            _check_input_size(source, info.st_size, MAX_ISO_FILE_BYTES)
-            files[target] = {"path": str(source), "bytes": info.st_size}
+            state = {"path": str(source), "bytes": info.st_size}
+            if target in original:
+                if info.st_size != original[target].size:
+                    raise _content_conflict(target)
+                skipped[target] = state
+            else:
+                _check_input_size(source, info.st_size, MAX_ISO_FILE_BYTES)
+                files[target] = state
 
     try:
         for value in paths:
             source = Path(os.path.abspath(value))
             visit(source, source.name)
-        if not files and not (directories - original.keys()):
+        if not (files or directories or skipped):
             raise CliError("NO_ADDITIONS", "Nothing new to write. Select a new file or folder.")
         if 1 + len(directories | {path for path, entry in original.items() if entry.directory}) > MAX_DIRECTORY_BLOCKS:
             raise DirectoryLimitExceeded(f"The combined tree exceeds the {MAX_DIRECTORY_BLOCKS:,}-block directory limit.")
-        if check_capacity is not None:
+        if skipped:
+            if hash_original is None:
+                raise InvalidImage("No verified reader for the existing file contents.")
+            _hash_inputs(skipped)
+            hashes = hash_original({target: original[target] for target in skipped})
+            for target, file in skipped.items():
+                if hashes[target] != file["sha256"]:
+                    raise _content_conflict(target)
+        if check_capacity is not None and (files or directories - original.keys()):
             check_capacity(payload_blocks(files))
-        for file in files.values():
-            source = Path(file["path"])
-            size, digest = file_state(source, max_bytes=MAX_ISO_FILE_BYTES)
-            if size != file["bytes"]:
-                raise CliError("INPUT_CHANGED", f"{source.name!r} changed size during preparation.")
-            file["sha256"] = digest
+        _hash_inputs(files)
     except (FileNotFoundError, PermissionError) as error:
         name = Path(error.filename).name if error.filename else source.name
         raise CliError("INPUT_UNAVAILABLE", f"SameDisc could not open {name!r}.") from error
-    return files, sorted(directories)
+    # Keep the selected directories in the manifest so older plans still compare as before.
+    return files, sorted(directories), skipped
+
+
+def no_changes(skipped):
+    return {"status": "no_changes", "message": "Nothing new to write. The selection is already on the disc.",
+            "new_files": 0, "new_directories": 0, "skipped_files": len(skipped)}
 
 
 def private_workspace(path):
@@ -176,9 +211,15 @@ def create_plan(fixture, paths):
     try:
         image = make_disc(workspace, fixture)
         image.chmod(0o600)
-        source, _, original, _ = read_disc(image, fixture)
-        files, directories = input_manifest(
-            paths, original, check_capacity=lambda blocks: ensure_space(estimate_blocks(blocks), FREE_BLOCKS))
+        with open_disc(image, fixture) as (source, _, original, _, read):
+            files, directories, skipped = input_manifest(
+                paths, original,
+                hash_original=lambda entries: {name: hash_entry(read, entry) for name, entry in entries.items()},
+                check_capacity=lambda blocks: ensure_space(estimate_blocks(blocks), FREE_BLOCKS))
+        new_directories = set(directories) - original.keys()
+        if not (files or new_directories):
+            shutil.rmtree(workspace)
+            return no_changes(skipped)
         estimate = estimate_blocks(payload_blocks(files))
         _, source_sha256 = file_state(image, private=True)
         plan_path = workspace / "plan.json"
@@ -186,12 +227,14 @@ def create_plan(fixture, paths):
                 "fixture": fixture, "source_sha256": source_sha256,
                 "volume_label": APPEND_VOLUME_ID,
                 "inputs": paths, "files": files, "directories": directories}
+        if skipped:
+            plan["skipped_files"] = skipped
         plan["plan_id"] = plan_digest(plan)
         write_plan(plan_path, plan)
         return {"status": "planned", "plan_id": plan["plan_id"], "plan_path": str(plan_path),
                 "fixture": fixture, "source_format": MODE_NAMES[source.mode], "target_lba": NEXT_LBA,
                 "old_files": sum(not entry.directory for entry in original.values()),
-                "new_files": len(files), "new_directories": len(set(directories) - original.keys()),
+                "new_files": len(files), "new_directories": len(new_directories), "skipped_files": len(skipped),
                 "estimated_blocks": estimate, "free_blocks": FREE_BLOCKS, "volume_label": APPEND_VOLUME_ID}
     except BaseException:
         shutil.rmtree(workspace)
@@ -207,15 +250,23 @@ def build_plan(plan_path):
     workspace = plan_path.parent
     image = workspace / "fixture.iso"
     try:
-        source, metadata, original, ranges = read_disc(image, plan["fixture"], expected_sha256=plan["source_sha256"])
+        with open_disc(image, plan["fixture"], expected_sha256=plan["source_sha256"]) as (
+            source, metadata, original, ranges, read
+        ):
+            try:
+                files, directories, skipped = input_manifest(
+                    plan["inputs"], original,
+                    hash_original=lambda entries: {name: hash_entry(read, entry) for name, entry in entries.items()})
+            except (CliError, JolietNameError, OSError) as error:
+                raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
     except (FixtureChanged, OSError) as error:
         raise CliError("SOURCE_CHANGED", "The synthetic source image changed after planning.") from error
-    try:
-        files, directories = input_manifest(plan["inputs"], original)
-    except (CliError, JolietNameError, OSError) as error:
-        raise CliError("INPUT_CHANGED", "The selected inputs no longer match the plan. Create a new plan.") from error
-    if files != plan.get("files") or directories != plan.get("directories"):
+    if (files != plan.get("files") or directories != plan.get("directories")
+            or skipped != plan.get("skipped_files", {})):
         raise CliError("INPUT_CHANGED", "The selected files or directories changed. Create a new plan.")
+    new_directories = set(directories) - original.keys()
+    if not (files or new_directories):
+        raise CliError("INVALID_PLAN", "The append plan has no new files or directories.")
     output = workspace / "session.iso"
     if os.path.lexists(output):
         raise CliError("OUTPUT_EXISTS", "This plan already has an output image. Create a new plan to build again.")
@@ -223,7 +274,7 @@ def build_plan(plan_path):
     with TemporaryDirectory(dir=workspace, prefix=".build-") as temporary:
         staged = Path(temporary) / "session.iso"
         blocks, digest = build_append_image(staged, metadata, source, NEXT_LBA, original, ranges,
-                                            additions, set(directories))
+                                            additions, new_directories)
         budget = blocks + SESSION_OVERHEAD
         ensure_space(budget, FREE_BLOCKS)
         try:
@@ -233,4 +284,4 @@ def build_plan(plan_path):
     return {"status": "verified", "plan_id": plan["plan_id"], "plan_path": str(plan_path),
             "fixture": plan["fixture"], "image_path": str(output), "target_lba": NEXT_LBA,
             "image_sha256": digest, "image_blocks": blocks, "budget_blocks": budget, "free_blocks": FREE_BLOCKS,
-            "volume_label": APPEND_VOLUME_ID}
+            "volume_label": APPEND_VOLUME_ID, "skipped_files": len(skipped)}
