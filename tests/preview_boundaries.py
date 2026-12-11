@@ -218,6 +218,23 @@ def check_rock_ridge(work):
     print("PASS inspection distinguishes unsupported Rock Ridge and directory budget from readable ISO/Joliet")
 
 
+def check_hybrid_dvd(work):
+    source = work / "hybrid-source"
+    source.mkdir()
+    (source / "shared.txt").write_bytes(b"Both trees")
+    (source / "mac-only.txt").write_bytes(b"Only in the Mac tree")
+    for partition_map in (False, True):
+        image = work / f"hfs-{partition_map}.iso"
+        options = ["-part"] if partition_map else []
+        subprocess.run(["mkisofs", "-quiet", "-hfs", *options, "-J", "-hide", "mac-only.txt",
+                        "-hide-joliet", "mac-only.txt", "-o", str(image), str(source)], check=True, capture_output=True)
+        with image.open("rb") as stream:
+            track = cd_device.Track(1, 1, 0, image.stat().st_size // BLOCK, 1, False, False, None)
+            report = _probe_session([track], track, stream.fileno(), BLOCK, medium="DVD+R")
+            assert report["reason"] == "UNSUPPORTED_FORMAT" and "cannot preserve" in report["message"]
+    print("PASS hybrid DVDs with Mac-only data are rejected before planning")
+
+
 def check_finder_view(work):
     track = cd_device.Track(4, 4, 7680, 464, 1, False, False, None)
     disc = ({"whole_disk": "disk4", "medium": "DVD+R"}, [track], None)
@@ -306,5 +323,6 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="samedisc-boundaries-") as directory:
         check_image_boundaries(Path(directory))
         check_rock_ridge(Path(directory))
+        check_hybrid_dvd(Path(directory))
     with TemporaryDirectory(prefix="samedisc-finder-view-") as directory:
         check_finder_view(Path(directory))

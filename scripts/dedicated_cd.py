@@ -12,7 +12,7 @@ from cd_device import DVD_CAPACITIES, MEDIA_BLOCKS, READ_ONLY_BLOCKS, DiscStatus
 from check_cd01 import SESSIONS, initial_track
 from iso9660 import CD_DATA_PAYLOAD, DirectoryLimitExceeded, InvalidImage, UnsupportedFilesystem, data_sector_reader, hash_entry
 from joliet_names import JolietNameError
-from session_image import UnsupportedRockRidge, capture_session_metadata, validate_range
+from session_image import UnsupportedHybridDVD, UnsupportedRockRidge, capture_session_metadata, validate_range
 from udf import MEDIA as UDF_MEDIA, is_udf_metadata
 
 
@@ -150,7 +150,7 @@ def _capture(status, tracks, session, read_raw):
                                         allow_udf=status.get("medium") in UDF_MEDIA)
     except DirectoryLimitExceeded as error:
         raise DiscStatusError(error.reason, str(error)) from None
-    except UnsupportedRockRidge as error:
+    except (UnsupportedRockRidge, UnsupportedHybridDVD) as error:
         raise DiscStatusError("UNSUPPORTED_FORMAT", str(error)) from None
     except (UnsupportedFilesystem, JolietNameError):
         raise DiscStatusError("UNSUPPORTED_FORMAT", "The session has unsupported directory features.") from None

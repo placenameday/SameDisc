@@ -24,6 +24,10 @@ class UnsupportedRockRidge(UnsupportedFilesystem):
     pass
 
 
+class UnsupportedHybridDVD(UnsupportedFilesystem):
+    pass
+
+
 def validate_range(lba, count, ranges):
     if not any(first <= lba < lba + count <= end for first, end in ranges):
         raise InvalidImage(f"extent LBA {lba}, blocks {count} is outside the allowed track ranges")
@@ -72,6 +76,12 @@ def capture_session_metadata(tracks, read_raw, *, source_session, expected_files
         return metadata[lba]
 
     if block_bytes == BLOCK:
+        # An HFS catalog can contain files deliberately absent from the ISO trees.
+        # Probe without retaining the system area in existing plans' metadata hashes.
+        system = read_payload(source.start)
+        if (system[1024:1026] == b"BD" or system[1024:1028] in (b"H+\x00\x04", b"HX\x00\x05")
+                or (system[:2] == b"ER" and int.from_bytes(system[2:4], "big") in (512, 1024, 2048, 4096))):
+            raise UnsupportedHybridDVD("This DVD has a Mac filesystem or partition map that SameDisc cannot preserve.")
         if allow_udf:
             from udf import has_udf, read_udf
 
